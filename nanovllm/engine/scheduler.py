@@ -5,6 +5,7 @@ from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
 
 
+# 决定这一步哪些请求可以一起计算，并配合 BlockManager 分配缓存空间。
 class Scheduler:
 
     def __init__(self, config: Config):
@@ -26,12 +27,13 @@ class Scheduler:
         scheduled_seqs = []
         num_batched_tokens = 0
 
-        # prefill
+        # 优先做 prefill。先计算已有输入的 K/V，处理到序列末尾时才能提交它的下一个 token。
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
                 break
+            # 没有块表是首次分配或抢占后的重建。有块表则从上次处理完的 token 位置接着算。
             if not seq.block_table:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
@@ -39,7 +41,8 @@ class Scheduler:
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
+            # 只有本批第一条请求允许用一部分预算分块处理，长输入可以跨多个 step。
+            if remaining < num_tokens and scheduled_seqs:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
@@ -51,27 +54,32 @@ class Scheduler:
                 self.running.append(seq)
             scheduled_seqs.append(seq)
 
+        # 只要选到了 prefill，这一步就整批做 prefill。当前实现将两个阶段分开执行。
         if scheduled_seqs:
             return scheduled_seqs, True
 
-        # decode
+        # decode 每条请求只送入一个 token，借助历史 K/V 预测下一个。
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
+            # 跨块时如果没有空闲块，从运行队列尾部抢占请求，回收它持有的缓存块。
             while not self.block_manager.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
                 else:
                     self.preempt(seq)
                     break
+            # 这是 while 的 else。只有循环在容量足够时结束，才会把当前请求加入批次。
             else:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
         assert scheduled_seqs
+        # 把这一步选中的请求按原顺序放回队首。结束的请求由 postprocess 移除。
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
+    # 抢占保留 token 列表并把请求放回等待队列，后面恢复时可复用仍命中的前缀块。
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
@@ -80,12 +88,15 @@ class Scheduler:
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
+            # 先登记本轮刚写满的缓存块，再推进序列的缓存长度。
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
+            # 如果只处理了 prefill 的中间一段，模型虽然给了采样结果，但这里先跳过。
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
             seq.append_token(token_id)
+            # 遇到结束 token（EOS）或达到最大输出长度时，释放请求持有的缓存块。
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)

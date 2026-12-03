@@ -11,6 +11,7 @@ from nanovllm.layers.rotary_embedding import get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 
 
+# Qwen3 的注意力子层，负责生成 Q/K/V、加入位置编码，再调用 attention 内核。
 class Qwen3Attention(nn.Module):
 
     def __init__(
@@ -74,6 +75,7 @@ class Qwen3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        # 一次矩阵乘法计算 Q、K、V。随后按各自宽度拆分，再变成 [token, 头, 头维度]。
         qkv = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = q.view(-1, self.num_heads, self.head_dim)
@@ -82,12 +84,15 @@ class Qwen3Attention(nn.Module):
         if not self.qkv_bias:
             q = self.q_norm(q)
             k = self.k_norm(k)
+        # Q/K 的相对匹配受位置影响。attention 层同时处理缓存写入和历史读取。
         q, k = self.rotary_emb(positions, q, k)
         o = self.attn(q, k, v)
+        # 把各查询头的结果拼回一个特征向量，再投影回模型的隐藏维度。
         output = self.o_proj(o.flatten(1, -1))
         return output
 
 
+# 前馈子层对每个 token 的向量做变换，先投影到更宽的空间，门控后再投影回来。
 class Qwen3MLP(nn.Module):
 
     def __init__(
@@ -117,6 +122,7 @@ class Qwen3MLP(nn.Module):
         return x
 
 
+# 一个 Decoder 层由注意力、MLP、归一化和残差连接组成。
 class Qwen3DecoderLayer(nn.Module):
 
     def __init__(
@@ -149,6 +155,7 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # 残差保存未归一化的主分支。第一层从 embedding 初始化，后面的层在 RMSNorm 中合并。
         if residual is None:
             hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
         else:
@@ -175,6 +182,7 @@ class Qwen3Model(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        # token ID 先变成向量，再逐层处理。最后的 norm 也负责合入最后一次残差。
         hidden_states = self.embed_tokens(input_ids)
         residual = None
         for layer in self.layers:
@@ -184,6 +192,7 @@ class Qwen3Model(nn.Module):
 
 
 class Qwen3ForCausalLM(nn.Module):
+    # 把检查点里的独立投影名称映射到引擎合并后的权重名称与切片。
     packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
@@ -199,6 +208,7 @@ class Qwen3ForCausalLM(nn.Module):
         super().__init__()
         self.model = Qwen3Model(config)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        # 模型配置允许时，输入的词表查表和输出的词表投影共享同一份权重。
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
 

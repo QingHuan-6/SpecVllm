@@ -18,8 +18,10 @@ def store_kvcache_kernel(
     slot_mapping_ptr,
     D: tl.constexpr,
 ):
+    # Triton 启动多个 GPU 程序，每个程序处理一个 token，把它的所有 KV 头写到指定 slot。
     idx = tl.program_id(0)
     slot = tl.load(slot_mapping_ptr + idx)
+    # -1 表示 CUDA Graph 为凑齐批次形状而补出的行，直接跳过写入。
     if slot == -1: return
     key_offsets = idx * key_stride + tl.arange(0, D)
     value_offsets = idx * value_stride + tl.arange(0, D)
@@ -31,6 +33,7 @@ def store_kvcache_kernel(
 
 
 def store_kvcache(key: torch.Tensor, value: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, slot_mapping: torch.Tensor):
+    # 新 K/V 的形状为 [token 数, KV 头数, 头维度]，把后两维合在一起便于复制。
     N, num_heads, head_dim = key.shape
     D = num_heads * head_dim
     assert key.stride(-1) == 1 and value.stride(-1) == 1
@@ -57,10 +60,12 @@ class Attention(nn.Module):
         self.k_cache = self.v_cache = torch.tensor([])
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+        # Q 像查询，K 用来计算匹配程度，V 是按匹配权重汇总的内容。这里缓存 K/V 供后续 token 使用。
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+        # prefill 可同时计算多个新位置的注意力。已有历史时通过块表读取缓存，否则直接用本轮的 K/V。
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache
@@ -68,6 +73,7 @@ class Attention(nn.Module):
                                        max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
+        # decode 每条请求只有一个查询位置，按块表和有效长度读取此前的 K/V。causal=True 保证只看当前位置及以前。
         else:    # decode
             o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
                                         cache_seqlens=context.context_lens, block_table=context.block_tables, 

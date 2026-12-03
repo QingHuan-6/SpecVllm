@@ -9,6 +9,7 @@ def divide(numerator, denominator):
     return numerator // denominator
 
 
+# 线性层做矩阵乘法，可选加偏置。张量并行通过切分权重，让多张 GPU 分担计算。
 class LinearBase(nn.Module):
 
     def __init__(
@@ -34,6 +35,7 @@ class LinearBase(nn.Module):
         raise NotImplementedError
 
 
+# 每张 GPU 都保留完整权重。
 class ReplicatedLinear(LinearBase):
 
     def __init__(
@@ -51,6 +53,7 @@ class ReplicatedLinear(LinearBase):
         return F.linear(x, self.weight, self.bias)
 
 
+# 沿输出特征切分权重，每张 GPU 用同一输入算出一部分输出。
 class ColumnParallelLinear(LinearBase):
 
     def __init__(
@@ -73,6 +76,7 @@ class ColumnParallelLinear(LinearBase):
         return F.linear(x, self.weight, self.bias)
 
 
+# 把 gate 和 up 等多个输出投影装进一块权重，一次矩阵乘法得到多份结果。
 class MergedColumnParallelLinear(ColumnParallelLinear):
 
     def __init__(
@@ -93,6 +97,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         param_data.copy_(loaded_weight)
 
 
+# 把 Q、K、V 三个投影装进一块权重。查询头和 KV 头的数量可以不同。
 class QKVParallelLinear(ColumnParallelLinear):
 
     def __init__(
@@ -128,6 +133,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         param_data.copy_(loaded_weight)
 
 
+# 沿输入特征切分。每张 GPU 用自己的一段输入计算部分和，再让各 GPU 的结果相加。
 class RowParallelLinear(LinearBase):
 
     def __init__(
@@ -150,6 +156,7 @@ class RowParallelLinear(LinearBase):
         param_data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # 偏置只由 rank 0 加一次，随后所有 GPU 的结果求和。
         y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
         if self.tp_size > 1:
             dist.all_reduce(y)

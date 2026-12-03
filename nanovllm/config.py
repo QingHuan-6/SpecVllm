@@ -3,17 +3,22 @@ from dataclasses import dataclass
 from transformers import AutoConfig
 
 
+# 引擎级配置。SamplingParams 则是每条生成请求自己的参数。
 @dataclass(slots=True)
 class Config:
     model: str
+    # prefill 每一步的 token 预算，以及一次最多选入多少条请求。
     max_num_batched_tokens: int = 16384
     max_num_seqs: int = 512
+    # 上下文长度配置上限。下面会根据模型配置缩小这个值。
     max_model_len: int = 4096
+    # KV 缓存池按 GPU 总显存预算估算，还要扣掉模型和运行时占用。
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
     enforce_eager: bool = False
     hf_config: AutoConfig | None = None
     eos: int = -1
+    # KV 池按固定大小的块分配。实际块数由 ModelRunner 启动时算出。
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
 

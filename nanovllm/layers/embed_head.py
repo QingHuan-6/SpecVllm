@@ -6,6 +6,7 @@ import torch.distributed as dist
 from nanovllm.utils.context import get_context
 
 
+# 输入 embedding 用 token ID 查词表，得到对应的向量。多卡时每张卡只持有一段词表。
 class VocabParallelEmbedding(nn.Module):
 
     def __init__(
@@ -35,6 +36,7 @@ class VocabParallelEmbedding(nn.Module):
         if self.tp_size > 1:
             mask = (x >= self.vocab_start_idx) & (x < self.vocab_end_idx)
             x = mask * (x - self.vocab_start_idx)
+        # 多卡时，把不属于本卡词表的查询结果清零，再让各卡相加得到完整结果。
         y = F.embedding(x, self.weight)
         if self.tp_size > 1:
             y = mask.unsqueeze(1) * y
@@ -42,6 +44,7 @@ class VocabParallelEmbedding(nn.Module):
         return y
 
 
+# 输出头把每个需要预测的位置映射成词表分数（logits），采样器随后从中选 token。
 class ParallelLMHead(VocabParallelEmbedding):
 
     def __init__(
@@ -56,10 +59,12 @@ class ParallelLMHead(VocabParallelEmbedding):
     def forward(self, x: torch.Tensor):
         context = get_context()
         if context.is_prefill:
+            # prefill 批次含多个位置，原版只取每条请求当前片段最后一行，用它预测下一个 token。
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
         logits = F.linear(x, self.weight)
         if self.tp_size > 1:
+            # 词表分数按 GPU 切分，集中到 rank 0 后按词表顺序拼回完整分数。
             all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
             dist.gather(logits, all_logits, 0)
             logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None

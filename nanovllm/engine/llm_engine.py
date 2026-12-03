@@ -12,6 +12,7 @@ from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
 
 
+# 推理总入口。负责接收请求、驱动调度与模型执行，并把结果还给调用者。
 class LLMEngine:
 
     def __init__(self, model, **kwargs):
@@ -22,12 +23,14 @@ class LLMEngine:
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn")
+        # 张量并行把同一个模型拆到多张 GPU。rank 0 留在主进程，其余 rank 各有一个工作进程。
         for i in range(1, config.tensor_parallel_size):
             event = ctx.Event()
             process = ctx.Process(target=ModelRunner, args=(config, i, event))
             process.start()
             self.ps.append(process)
             self.events.append(event)
+        # ModelRunner 先按显存决定 KV 块数，Scheduler 再用这个块数建立分配表。
         self.model_runner = ModelRunner(config, 0, self.events)
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
@@ -40,6 +43,7 @@ class LLMEngine:
         for p in self.ps:
             p.join()
 
+    # 字符串经分词器转成整数 token ID。也可以直接传入已经编码好的 ID 列表。
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
@@ -47,10 +51,13 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
+        # 一次 step 只执行一个批次。调度器先选请求，GPU 再前向并采样，最后更新请求状态。
         seqs, is_prefill = self.scheduler.schedule()
+        # 这项统计供进度条使用。prefill 返回正的输入 token 数，decode 用负的序列数标记阶段。
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        # 当前接口只在请求结束的那一步返回它的完整结果。
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
 
@@ -66,6 +73,7 @@ class LLMEngine:
         pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
+        # 这里是离线批处理。先把输入全入队，再一次次调用 step，直到没有待处理请求。
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = {}
@@ -85,6 +93,7 @@ class LLMEngine:
                 outputs[seq_id] = token_ids
                 pbar.update(1)
         pbar.close()
+        # 请求结束的顺序可能不同。按递增的请求 ID 排序，恢复传入顺序。
         outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
         outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
         return outputs

@@ -2,13 +2,16 @@ from dataclasses import dataclass
 import torch
 
 
+# 一次模型前向共用的批次信息。ModelRunner 在前向前设置，用完后清空。
 @dataclass(slots=True)
 class Context:
     is_prefill: bool = False
+    # prefill 展平多个请求，用累积长度和最大长度告诉 attention 每段从哪里开始、到哪里结束。
     cu_seqlens_q: torch.Tensor | None = None
     cu_seqlens_k: torch.Tensor | None = None
     max_seqlen_q: int = 0
     max_seqlen_k: int = 0
+    # slot_mapping 说明每个新 token 的 K/V 写到哪里。context_lens 给出 decode 每条请求的可读长度。
     slot_mapping: torch.Tensor | None = None
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None

@@ -6,6 +6,7 @@
 - **源码基线**：[GeeeekExplorer/nano-vllm `bb823b3`](https://github.com/GeeeekExplorer/nano-vllm/commit/bb823b3e06983d71485a8e1f23715ebd87d98ef8)。原版已支持分页 KV、前缀缓存、分块 prefill 和 CUDA Graph。调度采用 prefill 优先，decode 每条序列每步推进一个 token。
 - **代码仓库**：[QingHuan-6/SpecVllm](https://github.com/QingHuan-6/SpecVllm)。保留上游历史和 MIT 许可。各优化通过显式配置启用，以便回归和逐项消融。
 - **完成口径**：主体形成端到端可运行版本。扩展项继续完成任务书指定的能力、至少一项实测和对应报告。任务书的性能目标作为验收线，实测逐项登记达标或差距。以下周次为初始排期。
+- **实施顺序**：先在 NVIDIA CUDA 上从上游基线做到可复现的优化版，冻结接口、测试和实验基线。通过 CUDA 阶段验收后，再启动华为昇腾 NPU 的环境适配、移植和实测。
 
 ## 一、主体实现
 
@@ -15,7 +16,6 @@
 2. 从 `nanovllm/engine/llm_engine.py` 的 `add_request()` 和 `step()` 采集请求到达、入队、首 token、每次输出提交和结束时间。记录每步 prefill/decode 类型、实际 batch、上下文、缓存命中、抢占和有效输出 token 数。在线压测按预定时间注入请求，并保留到达与实际提交时间，避免队列阻塞掩盖过载。
 3. 用 CUDA Events 计 GPU 阶段时间，结合 Nsight Systems/Compute 或可用计数器分别归因 CPU 调度、kernel launch、权重 GEMM、KV attention 和采样同步。计时热身后重复至少三次，聚合统计。对具备计数器的代表性点做 roofline，使用 `max(FLOPs / 峰值算力, DRAM 字节 / 峰值带宽)` 作为理想下界，与实际耗时分开报告。KV 最低读取量按 `2 × 层数 × KV 头数 × head_dim × 上下文 token 数 × 元素字节数` 估算，与实际 DRAM 流量区分。
 4. 先测 batch `{1, 4, 16}` × 上下文 `{512, 2K, 8K}`，加入 CUDA Graph 开关。量化阶段补 BF16/FP16、W4A16、W8A8 和 KV 位宽，长上下文阶段补 16K、32K 及以上。记录无法运行的配置和原因。
-5. 昇腾侧先建立单卡 eager 基线。确定可用的具体卡型和显存，锁定驱动、固件、CANN、PyTorch 与 TorchNPU 的兼容版本。使用 `torch.npu.Event` 计设备时间，用 `msprof` 采集算子与内存数据。沿用相同工作负载，按实际卡型分别建立带宽和算力上界。[TorchNPU](https://github.com/Ascend/pytorch) · [昇腾 msprof 指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/83RC1/devaids/Profiling/atlasprofiling_16_0010.html)
 
 ### 2. 固定长度投机解码与正确性
 
@@ -49,7 +49,9 @@
 | RMSNorm、RoPE 与 MLP 融合 | 根据数据依赖按子图做融合。注意力侧实测 Q/K RMSNorm + RoPE，并评估与 KV 写入融合。MLP 侧优化 RMSNorm 与可融合的投影准备阶段，以及 gate/SiLU/up 的激活子图。昇腾端优先复用 CANN 算子，缺少相应融合算子时在目标卡型验证 Ascend C 或 Triton-Ascend 实现。 | 对齐各组输出，记录 kernel 数、临时张量、设备内存流量和整体 TPOT，分别给出 CUDA 与昇腾测量。[Triton-Ascend](https://github.com/Ascend/triton-ascend) |
 | CUDA 与昇腾 NPU | 将设备初始化、attention、KV 读写、低比特 linear、采样、计时和同步封装为后端接口。CUDA 使用原有 Triton、FlashAttention 和 CUDA Graph 路径。昇腾通过 TorchNPU 加载模型，先用 PyTorch NPU 算子跑通参考路径，再接入目标卡型支持的 CANN 分页 attention、KV 写入、W4A16/W8A8 和融合算子。逐项校验块布局、数据类型与量化格式，显式隔离原有的 `torch.cuda`、NCCL 初始化与 CUDA 专用依赖。调度和投机采样共用上层逻辑。 | 两端真机运行同一复现入口与可比模型和输入，验证模型加载、prefill、分页 decode、采样、投机验证和调度。报告各自同机基线、算子覆盖、回退路径与数据搬运开销。昇腾 W4A16 等算子能力按实际卡型和稠密 Qwen3 的实测确认。[TorchNPU](https://github.com/Ascend/pytorch) · [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend) |
 
-昇腾环境和基础算子提前验证，完整投机路径与树验证在缓存接口和固定草稿正确性稳定后推进。量化与稀疏会改变目标分布，分别对比各自的自回归版本和原始高精度版本。前者验证投机采样等价，后者衡量量化和稀疏的质量损失。
+树验证、约束草稿、KV 优化和低比特算子先在 CUDA 上实现并实测。量化与稀疏会改变目标分布，分别对比各自的自回归版本和原始高精度版本。前者验证投机采样等价，后者衡量量化和稀疏的质量损失。
+
+进入昇腾阶段后，确定卡型和显存，锁定驱动、固件、CANN、PyTorch 与 TorchNPU 的兼容版本。先建立单卡 eager 基线，再复用冻结的 CUDA 测试验证移植版本。使用 `torch.npu.Event` 计设备时间，用 `msprof` 采集算子与内存数据。沿用相同工作负载，按实际卡型建立带宽和算力上界。[TorchNPU](https://github.com/Ascend/pytorch) · [昇腾 msprof 指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/83RC1/devaids/Profiling/atlasprofiling_16_0010.html)
 
 ## 三、实验与验收
 
@@ -70,13 +72,23 @@ TTFT 取请求到达至首次输出的时间。TPOT 取首末输出时间差除�
 
 ## 四、里程碑和交付
 
+### 阶段一　NVIDIA CUDA
+
 | 周次 | 工作与完成标志 |
 | --- | --- |
-| 1–2 | 固化上游基线与设备环境，跑通 CUDA 示例，建立 JSONL 指标和基准脚本，绘出第一张 batch × 上下文 TPOT 图。落实昇腾真机与大显存 CUDA 资源，锁定昇腾环境并验证设备可见、权重加载和基础算子。 |
-| 3–5 | 完成固定草稿、批量验证入口、KV 提交和回滚、greedy 与随机测试。完成后端接口，跑通昇腾单卡自回归与分页 KV。 |
-| 6–7 | 完成自适应控制和双 SLO 调度的独立版本，跑通负载切换与对照。将相同的验证、采样和调度逻辑接入昇腾完整路径。 |
-| 8–10 | 完成树式验证、约束草稿、低比特 KV 与稀疏原型，并推进 W4A16、W8A8 和融合，保留逐项正确性与耗时记录。 |
-| 11–12 | 补齐双后端低比特和融合实测，完成 32K 以上验证、roofline、吞吐–时延主图与消融。核对性能目标，整理复现包、技术报告和投稿材料。 |
+| 1–2 | 在本机 NVIDIA GPU 跑通上游 CUDA 示例、Qwen3-0.6B 和原版 benchmark。建立 JSONL 指标和复现脚本，绘出第一张 batch × 上下文 TPOT 图，并确认长上下文所需的 CUDA 显存资源。 |
+| 3–5 | 完成固定草稿、批量验证、KV 提交与回滚，跑过 greedy 对齐和随机采样校正测试。 |
+| 6–7 | 完成自适应草稿和双 SLO 调度，验证两项优化的独立收益与组合效果。 |
+| 8–12 | 在 CUDA 上完成树式验证、约束草稿、低比特与稀疏 KV、W4A16、W8A8 和融合，验证 32K 以上上下文。完成 roofline、吞吐–时延曲线与逐项消融。 |
+
+**转入昇腾的条件**：CUDA 上有可复现的原版和优化版，能端到端跑通对话、代码和 JSON。正确性检查、性能数据、配置和复现脚本齐备，形成可用于移植对照的固定提交。每条任务书性能线登记实测结果和差距。
+
+### 阶段二　华为昇腾 NPU
+
+| 周次 | 工作与完成标志 |
+| --- | --- |
+| 13–14 | 落实昇腾真机，验证设备与基础算子。从稳定的 CUDA 版本提取公共接口，接入 TorchNPU，跑通模型加载、prefill、分页 KV 和单卡自回归。 |
+| 15–16 | 复用 CUDA 版的调度、投机验证和采样逻辑。接入实际卡型支持的量化与融合算子，完成双后端对照、昇腾性能归因和验收数据，整理复现包、技术报告和投稿材料。 |
 
 最终交付包含支持 CUDA 与昇腾 NPU 的可配置引擎、基准套件、两套环境锁定与复现脚本、原始结果和绘图脚本、含 roofline 与逐项消融的技术报告 1 份。形成论文投稿 1 篇，按任务书选择 MLSys、ICML、ASPLOS 类会议或 arXiv，关键模块可在本独立开源仓库发布，并视成熟度向上游提交 PR。论文围绕统一基线、工程实现、可复现实验与适用边界展开。
 

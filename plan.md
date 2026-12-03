@@ -2,7 +2,7 @@
 
 建议题目为《基于 nano-vLLM 的自适应投机解码与推理引擎优化研究》。本项目以完成任务书规定的推理工程目标为导向，优先复用成熟算法和算子，在同一引擎内完成集成、正确性验证和可复现实验。论文围绕三个问题展开：何时值得投机，长上下文如何改变解码瓶颈，以及固定延迟约束下能处理多少请求。
 
-- **任务依据**：《推理引擎中的解码加速优化研究》设计任务书 ENGINE-DECODE-2026-03，V1.0，2026-10-31。已与导师确认，任务书各研究内容及交付物均在项目范围内。
+- **任务依据**：《推理引擎中的解码加速优化研究》设计任务书 ENGINE-DECODE-2026-03，V1.0，2026-10-31。已与导师确认，任务书各研究内容及交付物均在项目范围内。本计划按项目调整采用 NVIDIA CUDA 与华为昇腾 NPU 作为双后端，其他性能目标沿用任务书。
 - **源码基线**：[GeeeekExplorer/nano-vllm `bb823b3`](https://github.com/GeeeekExplorer/nano-vllm/commit/bb823b3e06983d71485a8e1f23715ebd87d98ef8)。原版已支持分页 KV、前缀缓存、分块 prefill 和 CUDA Graph。调度采用 prefill 优先，decode 每条序列每步推进一个 token。
 - **代码仓库**：[QingHuan-6/SpecVllm](https://github.com/QingHuan-6/SpecVllm)。保留上游历史和 MIT 许可。各优化通过显式配置启用，以便回归和逐项消融。
 - **完成口径**：主体形成端到端可运行版本。扩展项继续完成任务书指定的能力、至少一项实测和对应报告。任务书的性能目标作为验收线，实测逐项登记达标或差距。以下周次为初始排期。
@@ -15,6 +15,7 @@
 2. 从 `nanovllm/engine/llm_engine.py` 的 `add_request()` 和 `step()` 采集请求到达、入队、首 token、每次输出提交和结束时间。记录每步 prefill/decode 类型、实际 batch、上下文、缓存命中、抢占和有效输出 token 数。在线压测按预定时间注入请求，并保留到达与实际提交时间，避免队列阻塞掩盖过载。
 3. 用 CUDA Events 计 GPU 阶段时间，结合 Nsight Systems/Compute 或可用计数器分别归因 CPU 调度、kernel launch、权重 GEMM、KV attention 和采样同步。计时热身后重复至少三次，聚合统计。对具备计数器的代表性点做 roofline，使用 `max(FLOPs / 峰值算力, DRAM 字节 / 峰值带宽)` 作为理想下界，与实际耗时分开报告。KV 最低读取量按 `2 × 层数 × KV 头数 × head_dim × 上下文 token 数 × 元素字节数` 估算，与实际 DRAM 流量区分。
 4. 先测 batch `{1, 4, 16}` × 上下文 `{512, 2K, 8K}`，加入 CUDA Graph 开关。量化阶段补 BF16/FP16、W4A16、W8A8 和 KV 位宽，长上下文阶段补 16K、32K 及以上。记录无法运行的配置和原因。
+5. 昇腾侧先建立单卡 eager 基线。确定可用的具体卡型和显存，锁定驱动、固件、CANN、PyTorch 与 TorchNPU 的兼容版本。使用 `torch.npu.Event` 计设备时间，用 `msprof` 采集算子与内存数据。沿用相同工作负载，按实际卡型分别建立带宽和算力上界。[TorchNPU](https://github.com/Ascend/pytorch) · [昇腾 msprof 指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/83RC1/devaids/Profiling/atlasprofiling_16_0010.html)
 
 ### 2. 固定长度投机解码与正确性
 
@@ -45,10 +46,10 @@
 | 分页 attention 与低比特 KV | 复用现有分页 KV 和 block table，先做 FP16/BF16 与 INT8 KV 参考对比。将 scale 存入块元数据，在 attention 内按块解量化，保留高精度注意力累加，避免全量 KV 解压到显存。接着实现 FP8 与一种更低位宽 KV 配置，并复用布局、装载和测试。 | 报告有效 KV 字节、实际读量、解量化成本、峰值占用、不同上下文的 TPOT 与质量变化。覆盖分页边界、前缀缓存命中和抢占重算。 |
 | 解码期 KV 稀疏 | 先实现保留近期窗口和固定起始位置的简单策略，再实现基于块相关度的选择。通过索引只读取选中块，观察筛选开销和实际字节变化。 | 在长上下文检索和常规负载上报告质量、召回、选择开销、读量和速度，绘制保留比例与质量的曲线。 |
 | W4A16 与 W8A8 | 接入兼容的低比特 GEMM。W4A16 使用分组打包权重和 scale，执行中解量化并维持 16 位激活。W8A8 实现权重量化、逐 token 或逐行激活量化和缩放累加。先接 FFN 和 QKV 投影，再按访存贡献扩展覆盖率。 | 核对内核数值、存储和计算 dtype，测单算子及端到端的耗时、显存、精度、支持的上下文和 batch。[TorchAO 量化接口](https://docs.pytorch.org/ao/stable/api_reference/api_ref_quantization.html) |
-| RMSNorm、RoPE 与 MLP 融合 | 根据数据依赖按子图做融合。注意力侧实测 Q/K RMSNorm + RoPE，并评估与 KV 写入融合。MLP 侧优化 RMSNorm 与可融合的投影准备阶段，以及 gate/SiLU/up 的激活子图。先逐组比对，再开启组合配置。 | 对齐各组输出，记录 kernel 数、临时张量、DRAM 流量和整体 TPOT，分别给出 CUDA 和 MPS 测量。 |
-| CUDA 与 Apple MPS | 提前用 Apple Silicon 真机做冒烟验证。将设备、attention、缓存、低比特 linear、计时和同步隔离成薄后端接口，在 MPS 实现单设备模型加载、prefill、分页 KV 读取、采样、投机验证及调度的完整执行路径。以 PyTorch MPS 参考实现对齐数据，再为低比特线性与热点融合接入可用 GPU 算子或 Metal 实现。CUDA 保留 Triton、FlashAttention 与 CUDA Graph 路径。 | 两台真机运行同一复现入口与可比模型/输入，提交每端环境清单、输出校验、吞吐和延迟。单独报告 MPS 低比特内核和融合覆盖情况，记录 CPU fallback。性能以各自同机基线计算。[PyTorch MPS 文档](https://docs.pytorch.org/docs/main/notes/mps.html) |
+| RMSNorm、RoPE 与 MLP 融合 | 根据数据依赖按子图做融合。注意力侧实测 Q/K RMSNorm + RoPE，并评估与 KV 写入融合。MLP 侧优化 RMSNorm 与可融合的投影准备阶段，以及 gate/SiLU/up 的激活子图。昇腾端优先复用 CANN 算子，缺少相应融合算子时在目标卡型验证 Ascend C 或 Triton-Ascend 实现。 | 对齐各组输出，记录 kernel 数、临时张量、设备内存流量和整体 TPOT，分别给出 CUDA 与昇腾测量。[Triton-Ascend](https://github.com/Ascend/triton-ascend) |
+| CUDA 与昇腾 NPU | 将设备初始化、attention、KV 读写、低比特 linear、采样、计时和同步封装为后端接口。CUDA 使用原有 Triton、FlashAttention 和 CUDA Graph 路径。昇腾通过 TorchNPU 加载模型，先用 PyTorch NPU 算子跑通参考路径，再接入目标卡型支持的 CANN 分页 attention、KV 写入、W4A16/W8A8 和融合算子。逐项校验块布局、数据类型与量化格式，显式隔离原有的 `torch.cuda`、NCCL 初始化与 CUDA 专用依赖。调度和投机采样共用上层逻辑。 | 两端真机运行同一复现入口与可比模型和输入，验证模型加载、prefill、分页 decode、采样、投机验证和调度。报告各自同机基线、算子覆盖、回退路径与数据搬运开销。昇腾 W4A16 等算子能力按实际卡型和稠密 Qwen3 的实测确认。[TorchNPU](https://github.com/Ascend/pytorch) · [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend) |
 
-树验证和 MPS 可以在缓存接口与固定草稿正确性稳定后推进。量化与稀疏会改变目标分布，分别对比各自的自回归版本和原始高精度版本。前者验证投机采样等价，后者衡量量化和稀疏的质量损失。
+昇腾环境和基础算子提前验证，完整投机路径与树验证在缓存接口和固定草稿正确性稳定后推进。量化与稀疏会改变目标分布，分别对比各自的自回归版本和原始高精度版本。前者验证投机采样等价，后者衡量量化和稀疏的质量损失。
 
 ## 三、实验与验收
 
@@ -61,7 +62,7 @@
 | 系统吞吐和 P99 TPOT | 固定双 SLO 下系统吞吐 ≥2×，P99 TPOT 相对基线劣化 ≤10% | 在预实验后冻结绝对 TTFT/TPOT 阈值、达标率以及尾延迟对照负载。报告同一到达率下的 P99、可持续请求率、输出 tokens/s 和 goodput，绘制到达率与吞吐、达标率、尾延迟曲线。 |
 | 4 bit 质量与显存 | 基准任务精度损失 ≤1%，显存占用降低 ≥50% | 固定非量化基线及模型 revision，使用同一评测集。精度同时给绝对百分点与相对变化。显存同时报告常驻权重、KV 实占、预留池及同工作量峰值，避免因预分配淹没差异。W4 单项和 W4 + KV 组合分别报告。 |
 | 上下文 | 稳定支持 32K 以上 | 固定总长度口径，至少验证 32,768 token 以上的代表配置及多次连续生成，记录输入与输出各自长度、峰值显存、EOS、回收状态和 TPOT。依据模型的位置编码能力配置上下文，并为需要的配置落实足够内存。 |
-| 可移植实现 | CUDA 和 Apple MPS 各至少一条完整路径 | 记录各平台从模型加载到最终 token 的完整执行日志、自动验证结果和至少一组对话、代码、JSON 实验。低比特与融合逐项记录其设备覆盖和性能。 |
+| 可移植实现 | 按项目调整，CUDA 与昇腾 NPU 各至少一条完整路径 | 记录两端真机从模型加载到最终 token 的完整执行日志、自动验证结果和至少一组对话、代码、JSON 实验。用同精度模型对照 logits 误差和 greedy 输出，并报告各端相对同机基线的速度、低比特与融合算子的覆盖及性能。 |
 
 TTFT 取请求到达至首次输出的时间。TPOT 取首末输出时间差除以首 token 之后的输出 token 数，单 token 请求单列。goodput 按每秒同时满足 TTFT 和 TPOT 的完成请求数统计。投机多 token 一次提交时保留实际提交时间，另报相邻输出事件间隔的 P99，识别平均 TPOT 掩盖的停顿。
 
@@ -71,18 +72,18 @@ TTFT 取请求到达至首次输出的时间。TPOT 取首末输出时间差除�
 
 | 周次 | 工作与完成标志 |
 | --- | --- |
-| 1–2 | 固化上游基线与设备环境，跑通 CUDA 示例，建立 JSONL 指标和基准脚本，绘出第一张 batch × 上下文 TPOT 图。预约 Apple Silicon 与大显存 CUDA 实验资源，跑通 MPS 参考算子冒烟。 |
-| 3–5 | 完成固定草稿、批量验证入口、KV 提交和回滚、greedy 与随机测试。完成后端接口，跑通 Apple 上的普通自回归。 |
-| 6–7 | 完成自适应控制和双 SLO 调度的独立版本，跑通负载切换与对照。将相同的验证和调度逻辑接入 MPS 完整路径。 |
+| 1–2 | 固化上游基线与设备环境，跑通 CUDA 示例，建立 JSONL 指标和基准脚本，绘出第一张 batch × 上下文 TPOT 图。落实昇腾真机与大显存 CUDA 资源，锁定昇腾环境并验证设备可见、权重加载和基础算子。 |
+| 3–5 | 完成固定草稿、批量验证入口、KV 提交和回滚、greedy 与随机测试。完成后端接口，跑通昇腾单卡自回归与分页 KV。 |
+| 6–7 | 完成自适应控制和双 SLO 调度的独立版本，跑通负载切换与对照。将相同的验证、采样和调度逻辑接入昇腾完整路径。 |
 | 8–10 | 完成树式验证、约束草稿、低比特 KV 与稀疏原型，并推进 W4A16、W8A8 和融合，保留逐项正确性与耗时记录。 |
 | 11–12 | 补齐双后端低比特和融合实测，完成 32K 以上验证、roofline、吞吐–时延主图与消融。核对性能目标，整理复现包、技术报告和投稿材料。 |
 
-最终交付包含可配置的 CUDA/MPS 引擎、基准套件、环境锁定与复现脚本、原始结果和绘图脚本、含 roofline 与逐项消融的技术报告 1 份。形成论文投稿 1 篇，按任务书选择 MLSys、ICML、ASPLOS 类会议或 arXiv，关键模块可在本独立开源仓库发布，并视成熟度向上游提交 PR。论文围绕统一基线、工程实现、可复现实验与适用边界展开。
+最终交付包含支持 CUDA 与昇腾 NPU 的可配置引擎、基准套件、两套环境锁定与复现脚本、原始结果和绘图脚本、含 roofline 与逐项消融的技术报告 1 份。形成论文投稿 1 篇，按任务书选择 MLSys、ICML、ASPLOS 类会议或 arXiv，关键模块可在本独立开源仓库发布，并视成熟度向上游提交 PR。论文围绕统一基线、工程实现、可复现实验与适用边界展开。
 
-## 五、任务书参考资料
+## 五、参考资料
 
 - [TableTune](https://arxiv.org/abs/2610.38968) 用于参考草稿长度标定和在线控制。
 - [MoE 投机解码的带宽与草稿长度分析](https://arxiv.org/abs/2610.34440) 用于参考字节量、实测带宽和验证成本的建模方法。
 - [Multi-Token Prediction Done Right](https://arxiv.org/abs/2610.38331) 用于对照模型内多 token 草稿与外置小模型草稿的设计差异。
 - [SPECMEM](https://arxiv.org/abs/2610.31840) 用于参考结构化工具调用的投机负载与接受率分析。
-- [Apple Silicon 推理优化评估](https://arxiv.org/abs/2610.31479) 用于设计 MPS 对照实验和分析跨设备性能差异。
+- [TorchNPU](https://github.com/Ascend/pytorch) 和 [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend) 用于参考昇腾环境适配、算子接入与推理后端设计。

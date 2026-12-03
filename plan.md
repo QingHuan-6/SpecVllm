@@ -68,7 +68,41 @@
 
 TTFT 取请求到达至首次输出的时间。TPOT 取首末输出时间差除以首 token 之后的输出 token 数，单 token 请求单列。goodput 按每秒同时满足 TTFT 和 TPOT 的完成请求数统计。投机多 token 一次提交时保留实际提交时间，另报相邻输出事件间隔的 P99，识别平均 TPOT 掩盖的停顿。
 
-实验按原版、自适应投机、双 SLO、二者组合和各量化配置逐项消融。硬件限制需要单独登记。例如 Qwen3-4B 的 32K BF16 KV 约需 4.5 GiB，加上约 7.5 GiB 权重，单卡 12 GiB 的余量不足以覆盖双模型和运行时。大模型长上下文实验安排低比特配置或更大显存设备，并记录高精度对照在相同平台上的可比口径。[Qwen3-4B 配置](https://huggingface.co/Qwen/Qwen3-4B/raw/main/config.json)
+实验按原版、自适应投机、双 SLO、二者组合和各量化配置逐项消融。不同设备分别计算相对各自基线的收益。
+
+### 显存怎么算
+
+本机是 RTX 5070 Ti Laptop，`nvidia-smi` 测得总显存 12,227 MiB（约 11.94 GiB），空闲显存随系统负载变化。表中 “8 / 12 / 16 / 24 / 32 / 48 GiB” 为单卡规格。BF16 权重按模型参数量乘 2 字节估算。BF16 KV 每 token 为 `2 × 层数 × KV 头数 × head_dim × 2 字节`，最前面的 2 对应 K 和 V。
+
+| Qwen3 模型 | BF16 权重约占 | BF16 KV 每 token | 8K / 32K 单请求 BF16 KV |
+| --- | ---: | ---: | ---: |
+| 0.6B | 1.12 GiB | 112 KiB | 0.88 / 3.50 GiB |
+| 1.7B | 3.17 GiB | 112 KiB | 0.88 / 3.50 GiB |
+| 4B | 7.45 GiB | 144 KiB | 1.13 / 4.50 GiB |
+| 8B（8.2B 参数） | 15.27 GiB | 144 KiB | 1.13 / 4.50 GiB |
+
+表中上下文按输入与输出的总 token 数计算，实际显存还需给候选 token、分页块取整、模型加载峰值、prefill 临时张量、算子 workspace 与 CUDA Graph 预留空间。做容量估算时假定同时运行的请求都达到给定长度，且前缀没有共享。双模型的两套 KV 都要计入。0.6B 草稿的 KV 每 token 与 1.7B 目标相同，长上下文里它会占掉相当多的显存。[0.6B 配置](https://huggingface.co/Qwen/Qwen3-0.6B/raw/main/config.json) · [1.7B 配置](https://huggingface.co/Qwen/Qwen3-1.7B/raw/main/config.json) · [4B 配置](https://huggingface.co/Qwen/Qwen3-4B/raw/main/config.json) · [8B 配置](https://huggingface.co/Qwen/Qwen3-8B/raw/main/config.json)
+
+### 显存档位与投机实验
+
+| 单卡显存 | 目标模型 ← 草稿 | 建议先跑的配置与容量判断 | 实验用途 |
+| --- | --- | --- | --- |
+| **8 GiB** | 0.6B ← 无草稿或 n-gram，1.7B ← 0.6B | 0.6B 在 batch 4 × 2K 的权重加 KV 约 **1.99 GiB**。双模型从 batch 1 × 2K 起步，约 **4.72 GiB**。 | 跑通 CUDA、自回归和 n-gram 验证。双模型只做短上下文的固定草稿与回滚正确性。 |
+| **12 GiB，本机主线** | 1.7B ← 0.6B，另设 n-gram 对照 | batch 1 × 8K 约 **6.03 GiB**。多请求从 batch 4 × 4K 或 batch 8 × 2K 起步，两者均约 **7.78 GiB**。batch 16 先用 512 token。 | 全量跑对话、代码补全、JSON，做固定及自适应草稿、树式验证、结构化草稿、双 SLO 的核心实验。 |
+| **12 GiB，本机补充** | 4B ← n-gram，4B ← 0.6B，1.7B ← 无草稿 | 4B + n-gram 在 batch 1 × 16K 约 **9.70 GiB**。4B + 0.6B 在 2K、4K、8K 依次约 **9.07 / 9.57 / 10.57 GiB**，先测 2K，4K 和 8K 视峰值扩展。32K 优先用 1.7B 单模型约 **6.67 GiB**，1.7B + 0.6B 约 **11.28 GiB**，留给运行时的空间不足。 | 4B 短上下文用来检查 0.6B 草稿相对目标更小时的加速潜力。1.7B 单模型跑 32K 稳定性、KV 量化与稀疏消融。4B W4A16 接通后再尝试长上下文 n-gram。 |
+| **16 GiB** | 4B ← 0.6B | batch 2 × 8K 或 batch 4 × 4K 均约 **12.57 GiB**。双模型单请求 32K 已约 **16.57 GiB**。 | 做 4B 双模型的多请求、固定/自适应草稿和在线调度对照。 |
+| **24 GiB** | 4B ← 0.6B，8B ← 0.6B | 4B 双模型 batch 1 × 32K 约 **16.57 GiB**。8B 双模型 batch 1 × 8K 约 **18.39 GiB**，batch 2 × 8K 约 **20.39 GiB**，先从 batch 1 验证峰值。 | 补充 4B 双模型长上下文、同卡高精度/量化对照，以及 8B 的短上下文投机性能。 |
+| **32–48 GiB** | 8B ← 0.6B | 8B 双模型 batch 1 × 32K 约 **24.39 GiB**，可在 32 GiB 档验证。batch 2 × 32K 或 batch 4 × 16K 均约 **32.39 GiB**，安排在 48 GiB 档。 | 验证更大目标模型的投机收益，以及长上下文多请求下受 KV 带宽限制的情况。 |
+
+以上数字是权重与有效 KV 的估算。12 GiB 卡初期留约 2 GiB 给运行时，先跑 eager、batch 1、最多 128 个输出 token，用分块 prefill 控制峰值，再逐步打开 CUDA Graph、增加并发和上下文。每个配置记录 GPU 可用显存、权重加载峰值、prefill 峰值、decode 峰值、缓存预留与实际使用量。现在的 `allocate_kv_cache()` 会按显存预算预分配池。双模型首版应共用设备初始化，统一扣除两份权重和运行时开销，再给目标与草稿分配各自的块池。可按每条请求的剩余 token 和 draft 上限控制准入。用保守的实际空闲显存验证表中的边界配置。
+
+### 能跑与能加速分别验证
+
+1. **不买新卡即可启动。** 在本机先做 **Qwen3-1.7B ← Qwen3-0.6B**，加上同目标模型的自回归和 n-gram 对照。从 batch 1、上下文 512/2K、输出 128 token 开始，固定草稿 `k ∈ {1, 2, 4, 8}`，跑通后扩到 8K、batch 4 × 4K 和 batch 8 × 2K。n-gram 从已有文本里找候选，只用一套模型和 KV。对话、代码、JSON 分开标记 n-gram 命中率、草稿接受率、平均提交长度和 TPOT。greedy 用于正确性对齐，随机性能/分布实验用同一采样配置和一致的 tokenizer、EOS、模板。[vLLM n-gram 说明](https://docs.vllm.ai/en/stable/features/speculative_decoding/n_gram/)
+2. **先做加速可行性预实验。** 每种工作负载分别测目标模型普通 decode 的单步时间 `T_base`、投机整轮时间 `T_round`（含草稿生成、目标验证、采样与 KV 提交），以及平均提交 token 数 `E[M]`。在相同负载下估算加速比 `E[M] × T_base / T_round`。例如投机一轮耗时是普通一步的 1.6 倍，要达到 1.8× 就要平均提交至少 2.88 个 token。1.7B 目标较小，0.6B 草稿生成开销和上下文较长时的双 KV 读取都可能压低收益。先在同卡用 4B 短上下文交叉检查，再用 24 GiB 档的 8B 配置补充验证。系统 2× 目标另用固定 SLO 的到达率扫描验证。
+3. **本机先完成 32K，再做超过 32K。** 32K 用 1.7B 单模型，示例为输入 32,000 + 输出 768。超过 32K 优先用 Qwen3-4B 的官方 YaRN 方案，示例为输入 40,192 + 输出 768。当前 nano-vLLM 的 RoPE 代码只读取频率基数，需接入并对照验证 YaRN 后再把该配置用于质量验收。40K 的 4B BF16 权重加 KV 约 **13.08 GiB**，安排在 24 GiB 卡做 BF16 对照。本机可用 W4A16 4B + n-gram 补测 40K，理想权重加 BF16 KV 约 **7.49 GiB**，另外计入量化元数据、保留的高精度层和运行时。0.6B 和 1.7B 默认按官方 32K 范围使用。[Qwen3-4B 长上下文说明](https://huggingface.co/Qwen/Qwen3-4B#processing-long-texts) · [Qwen3-0.6B 模型卡](https://huggingface.co/Qwen/Qwen3-0.6B) · [Qwen3-1.7B 模型卡](https://huggingface.co/Qwen/Qwen3-1.7B)
+4. **显存降低 50% 有长度依赖。** 以 4B、32K 单请求为例，BF16 权重与 KV 粗算 **11.95 GiB**。理想 W4 权重加 BF16 KV 约 **6.36 GiB**，降幅约 **47%**。理想 W4 加 INT8 KV 约 **4.11 GiB**，降幅约 **66%**。最终在同一卡、同模型和相同工作负载下报告 W4 单项与 W4 + KV 组合的实际峰值、质量和速度。32K 下仅做 W4 的验收线需要结合实测解释，性能和精度目标采用任务书口径。
+5. **昇腾按实卡容量复用矩阵。** CUDA 阶段通过后，先在昇腾单卡上依次跑通 0.6B 和 1.7B 的自回归，再跑 1.7B ← 0.6B 的 batch 1、512/2K 固定草稿。更长上下文和 4B 配置按可用显存、CANN 算子支持及昇腾的实测峰值扩展。
 
 ## 四、里程碑和交付
 

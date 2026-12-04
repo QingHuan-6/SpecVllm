@@ -1,0 +1,132 @@
+"""离线测量不同 batch 和上下文长度下的 TTFT、TPOT 与峰值显存。"""
+
+import argparse
+import json
+import random
+from pathlib import Path
+from time import perf_counter
+
+import torch
+
+from nanovllm import LLM, SamplingParams
+
+
+def run_batch(engine, prompts, params):
+    """同一时刻提交所有请求，记录每条请求的首末输出时间。"""
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    started = perf_counter()
+    sequences = []
+    for prompt in prompts:
+        engine.add_request(prompt, params)
+        sequences.append(engine.scheduler.waiting[-1])
+
+    first_tokens = {}
+    last_tokens = {}
+    while not engine.is_finished():
+        outputs, _ = engine.step()
+        elapsed = perf_counter() - started
+        for seq in sequences:
+            if seq.num_completion_tokens and seq.seq_id not in first_tokens:
+                first_tokens[seq.seq_id] = elapsed
+        for seq_id, _ in outputs:
+            last_tokens[seq_id] = elapsed
+
+    elapsed = max(last_tokens.values())
+    requests = []
+    for seq in sequences:
+        first = first_tokens[seq.seq_id]
+        last = last_tokens[seq.seq_id]
+        count = seq.num_completion_tokens
+        if count != params.max_tokens:
+            raise RuntimeError(f"Expected {params.max_tokens} output tokens, got {count}")
+        requests.append({
+            "output_tokens": count,
+            "ttft_ms": first * 1000,
+            "tpot_ms": (last - first) * 1000 / (count - 1),
+        })
+    output_tokens = sum(request["output_tokens"] for request in requests)
+    return {
+        "requests": requests,
+        "elapsed_seconds": elapsed,
+        "output_tokens_per_second": output_tokens / elapsed,
+        "peak_allocated_mib": torch.cuda.max_memory_allocated() / 1024**2,
+        "peak_reserved_mib": torch.cuda.max_memory_reserved() / 1024**2,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
+    parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4, 16])
+    parser.add_argument("--context-lengths", nargs="+", type=int, default=[512, 2048, 8192],
+                        help="输入和输出合计的 token 数")
+    parser.add_argument("--output-tokens", type=int, default=128)
+    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--eager", action="store_true", help="关闭 CUDA Graph")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    args = parser.parse_args()
+
+    model = args.model.expanduser()
+    if not model.is_dir():
+        parser.error(f"模型目录不存在：{model}")
+    if min(args.batch_sizes) < 1 or args.repetitions < 1:
+        parser.error("batch 和重复次数必须为正数")
+    if not 2 <= args.output_tokens < min(args.context_lengths):
+        parser.error("输出长度至少为 2 且必须小于总上下文长度")
+    if args.max_num_batched_tokens < 1 or not 0 < args.gpu_memory_utilization <= 1:
+        parser.error("prefill token 预算必须为正数，显存比例必须在 (0, 1] 内")
+
+    # 原版 CUDA Graph 以 16 为步长捕获大批次，预留能容纳最大测试 batch 的图。
+    max_batch = (max(args.batch_sizes) + 15) // 16 * 16
+    engine = LLM(
+        str(model),
+        enforce_eager=args.eager,
+        max_model_len=max(args.context_lengths),
+        max_num_seqs=max_batch,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+    )
+    config = engine.model_runner.config
+    params = SamplingParams(temperature=0.6, max_tokens=args.output_tokens, ignore_eos=True)
+    vocab_limit = min(10000, config.hf_config.vocab_size)
+    metadata = {
+        "model": str(model),
+        "gpu": torch.cuda.get_device_name(),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "mode": "eager" if args.eager else "cuda_graph",
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "max_num_batched_tokens": args.max_num_batched_tokens,
+        "seed": args.seed,
+    }
+    for batch_size in args.batch_sizes:
+        for context_length in args.context_lengths:
+            case = metadata | {
+                "batch_size": batch_size,
+                "context_tokens": context_length,
+                "input_tokens": context_length - args.output_tokens,
+                "output_tokens": args.output_tokens,
+            }
+            blocks_per_request = (context_length + engine.scheduler.block_size - 1) // engine.scheduler.block_size
+            if context_length > config.max_model_len or blocks_per_request * batch_size > config.num_kvcache_blocks:
+                print(json.dumps(case | {"status": "skipped", "reason": "model_or_kv_capacity"}), flush=True)
+                continue
+
+            for repetition in range(args.repetitions + 1):
+                # 形状和轮次决定输入，调整矩阵顺序或跳过其他配置也能重现本轮。
+                rng = random.Random(f"{args.seed}:{batch_size}:{context_length}:{repetition}")
+                torch.manual_seed(rng.randrange(2**63))
+                prompts = [
+                    rng.choices(range(vocab_limit), k=case["input_tokens"])
+                    for _ in range(batch_size)
+                ]
+                stats = run_batch(engine, prompts, params)
+                if repetition:
+                    print(json.dumps(case | {"status": "ok", "repetition": repetition} | stats), flush=True)
+
+
+if __name__ == "__main__":
+    main()

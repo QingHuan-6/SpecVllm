@@ -51,9 +51,11 @@ class ModelRunner:
             if draft_config is not None:
                 self.draft_runner = ModelRunner(draft_config, rank, [], initialize_process_group=False)
                 self.allocate_shared_kv_cache()
+                if not self.draft_runner.enforce_eager:
+                    self.draft_runner.capture_cudagraph()
             elif initialize_process_group:
                 self.allocate_kv_cache()
-            if not self.enforce_eager:
+            if initialize_process_group and not self.enforce_eager:
                 self.capture_cudagraph()
         except BaseException:
             if initialize_process_group and self.world_size == 1:
@@ -235,10 +237,12 @@ class ModelRunner:
         context_lens = []
         for seq in seqs:
             input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
+            position = len(seq) - 1
+            positions.append(position)
             context_lens.append(len(seq))
             # 绝对位置用于 RoPE，slot_mapping 用于写显存，二者在分页布局下通常不同。
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
+            logical_block, offset = divmod(position, self.block_size)
+            slot_mapping.append(seq.block_table[logical_block] * self.block_size + offset)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -259,6 +263,13 @@ class ModelRunner:
         try:
             hidden_states = self.model(input_ids, positions)
             return self.model.compute_logits(hidden_states, all_positions=all_positions)
+        finally:
+            reset_context()
+
+    def run_decode_logits(self, seqs: list[Sequence]):
+        try:
+            input_ids, positions = self.prepare_decode(seqs)
+            return self.run_model(input_ids, positions, False)
         finally:
             reset_context()
 
@@ -314,7 +325,7 @@ class ModelRunner:
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
-        outputs = torch.zeros(max_bs, hf_config.hidden_size)
+        outputs = torch.zeros(max_bs, hf_config.hidden_size, dtype=hf_config.dtype)
         self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
         self.graphs = {}
         self.graph_pool = None

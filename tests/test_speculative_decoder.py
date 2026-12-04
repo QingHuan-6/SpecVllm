@@ -31,6 +31,9 @@ class FakeRunner:
     def run(self, seqs, is_prefill):
         return [self.predict(len(seq) - 1) for seq in seqs]
 
+    def run_decode_logits(self, seqs):
+        return torch.nn.functional.one_hot(torch.tensor(self.run(seqs, False)), 8)
+
 
 class SpeculativeDecoderTest(unittest.TestCase):
     def prepare(self, target, num_seqs=1):
@@ -83,6 +86,25 @@ class SpeculativeDecoderTest(unittest.TestCase):
             self.assertEqual(decoder.stats.fallback_tokens, 1)
             self.assertEqual(seq.completion_token_ids, [1, 1])
             self.assertEqual(seq.num_cached_tokens, 4)
+            self.assertFalse(decoder.states)
+
+    def test_adaptive_fallback_can_resume_from_committed_draft_cache(self):
+        with patch.object(Sequence, "block_size", 4):
+            target = FakeRunner(lambda pos: 1)
+            decoder = SpeculativeDecoder(FakeRunner(lambda pos: 1), num_speculative_tokens=2, adaptive=True)
+            scheduler, (seq,) = self.prepare(target)
+
+            with patch.object(decoder.policy, "choose", side_effect=[2, 0, 2]):
+                self.assertEqual(self.decode(decoder, scheduler, target), 3)
+                retained = decoder.states[seq.seq_id].num_cached_tokens
+                self.assertEqual(self.decode(decoder, scheduler, target), 1)
+                self.assertEqual(decoder.states[seq.seq_id].num_cached_tokens, retained)
+                self.assertEqual(decoder.states[seq.seq_id].token_ids, seq.token_ids)
+                self.assertEqual(self.decode(decoder, scheduler, target), 3)
+
+            self.assertTrue(seq.is_finished)
+            self.assertEqual(seq.completion_token_ids, [1] * 8)
+            self.assertEqual(decoder.stats.disabled_rounds, 1)
             self.assertFalse(decoder.states)
 
 

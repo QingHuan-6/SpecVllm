@@ -1,0 +1,87 @@
+"""对话、代码补全和 JSON 的固定数据集实验。"""
+
+import argparse
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import torch
+
+from bench_decode import run_batch
+from nanovllm import LLM, SamplingParams
+
+
+def load_workloads(engine, source: Path):
+    workloads = defaultdict(list)
+    for line in source.read_text(encoding="utf-8").splitlines():
+        example = json.loads(line)
+        if example["kind"] == "code":
+            ids = engine.tokenizer.encode(example["prompt"])
+        else:
+            ids = engine.tokenizer.apply_chat_template(
+                example["messages"],
+                tokenize=True,
+                return_dict=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        workloads[example["kind"]].append((example["id"], ids))
+    return workloads
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--draft-model", type=Path)
+    parser.add_argument("--speculative-tokens", type=int, default=0)
+    parser.add_argument("--adaptive-speculation", action="store_true")
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--output-tokens", type=int, default=96)
+    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--temperature", type=float, default=0.6)
+    parser.add_argument("--eager", action="store_true")
+    parser.add_argument("--dataset", type=Path, default=Path(__file__).with_name("benchmarks") / "workloads.jsonl")
+    args = parser.parse_args()
+    if min(args.batch_size, args.output_tokens, args.repetitions) < 1:
+        parser.error("batch-size, output-tokens and repetitions must be positive")
+    params = SamplingParams(temperature=args.temperature, max_tokens=args.output_tokens)
+    max_batch = (args.batch_size + 15) // 16 * 16
+    draft = str(args.draft_model.expanduser()) if args.draft_model else None
+    engine = LLM(
+        str(args.model.expanduser()), draft_model=draft, num_speculative_tokens=args.speculative_tokens,
+        adaptive_speculation=args.adaptive_speculation,
+        enforce_eager=args.eager, max_model_len=2048, max_num_seqs=max_batch,
+        max_num_batched_tokens=1024, gpu_memory_utilization=0.72,
+    )
+    workloads = load_workloads(engine, args.dataset)
+    for kind, entries in workloads.items():
+        for start in range(0, len(entries), args.batch_size):
+            batch = entries[start:start + args.batch_size]
+            if any(len(ids) + args.output_tokens > engine.model_runner.config.max_model_len for _, ids in batch):
+                raise ValueError("Workload exceeds max_model_len")
+            for repetition in range(args.repetitions + 1):
+                torch.manual_seed(args.seed + repetition)
+                result = run_batch(engine, [ids for _, ids in batch], params, include_tokens=True)
+                if repetition == 0:
+                    continue
+                for request, (case_id, ids) in zip(result["requests"], batch):
+                    request["case_id"] = case_id
+                    request["input_tokens"] = len(ids)
+                    text = engine.tokenizer.decode(request["token_ids"], skip_special_tokens=True)
+                    request["text"] = text
+                    if kind == "json":
+                        try:
+                            request["parsed_json_object"] = isinstance(json.loads(text), dict)
+                        except json.JSONDecodeError:
+                            request["parsed_json_object"] = False
+                print(json.dumps({
+                    "workload": kind, "repetition": repetition, "batch_size": len(batch),
+                    "speculative_tokens": args.speculative_tokens, "temperature": args.temperature,
+                    "adaptive_speculation": args.adaptive_speculation,
+                    "mode": "eager" if args.eager else "cuda_graph",
+                } | result, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

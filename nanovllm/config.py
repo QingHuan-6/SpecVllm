@@ -23,6 +23,7 @@ class Config:
     num_kvcache_blocks: int = -1
     draft_model: str | None = None
     num_speculative_tokens: int = 0
+    adaptive_speculation: bool = False
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -30,6 +31,8 @@ class Config:
         assert 1 <= self.tensor_parallel_size <= 8
         if self.num_speculative_tokens < 0:
             raise ValueError("num_speculative_tokens must be nonnegative")
+        if self.adaptive_speculation and not self.num_speculative_tokens:
+            raise ValueError("Adaptive speculation requires a positive draft length limit")
         if self.num_speculative_tokens and (not self.draft_model or self.tensor_parallel_size != 1):
             raise ValueError("Speculative decoding requires a draft_model and tensor_parallel_size=1")
         self.hf_config = AutoConfig.from_pretrained(self.model)

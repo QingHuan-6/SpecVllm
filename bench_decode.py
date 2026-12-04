@@ -3,6 +3,7 @@
 import argparse
 import json
 import random
+from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
 
@@ -11,10 +12,12 @@ import torch
 from nanovllm import LLM, SamplingParams
 
 
-def run_batch(engine, prompts, params):
+def run_batch(engine, prompts, params, *, include_tokens: bool = False):
     """同一时刻提交所有请求，记录每条请求的首末输出时间。"""
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
+    decoder = engine.speculative_decoder
+    previous_stats = asdict(decoder.stats) if decoder is not None else None
     started = perf_counter()
     sequences = []
     for prompt in prompts:
@@ -38,21 +41,36 @@ def run_batch(engine, prompts, params):
         first = first_tokens[seq.seq_id]
         last = last_tokens[seq.seq_id]
         count = seq.num_completion_tokens
-        if count != params.max_tokens:
+        if not 1 <= count <= params.max_tokens or (params.ignore_eos and count != params.max_tokens):
             raise RuntimeError(f"Expected {params.max_tokens} output tokens, got {count}")
-        requests.append({
+        request = {
             "output_tokens": count,
             "ttft_ms": first * 1000,
-            "tpot_ms": (last - first) * 1000 / (count - 1),
-        })
+            "tpot_ms": (last - first) * 1000 / (count - 1) if count > 1 else None,
+        }
+        if include_tokens:
+            request["token_ids"] = seq.completion_token_ids
+        requests.append(request)
     output_tokens = sum(request["output_tokens"] for request in requests)
-    return {
+    result = {
         "requests": requests,
         "elapsed_seconds": elapsed,
         "output_tokens_per_second": output_tokens / elapsed,
         "peak_allocated_mib": torch.cuda.max_memory_allocated() / 1024**2,
         "peak_reserved_mib": torch.cuda.max_memory_reserved() / 1024**2,
     }
+    if previous_stats is not None:
+        speculation = {
+            key: value - previous_stats[key] for key, value in asdict(decoder.stats).items()
+        }
+        proposed = speculation["proposed_tokens"]
+        verified = speculation["verified_requests"]
+        speculation["acceptance_rate"] = speculation["accepted_tokens"] / proposed if proposed else None
+        speculation["mean_emitted_per_verification"] = (
+            speculation["speculative_output_tokens"] / verified if verified else None
+        )
+        result["speculation"] = speculation
+    return result
 
 
 def main():
@@ -64,6 +82,10 @@ def main():
     parser.add_argument("--output-tokens", type=int, default=128)
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--draft-model", type=Path, help="投机解码使用的本地草稿模型目录")
+    parser.add_argument("--speculative-tokens", type=int, default=0)
+    parser.add_argument("--adaptive-speculation", action="store_true")
+    parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--eager", action="store_true", help="关闭 CUDA Graph")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
@@ -78,6 +100,11 @@ def main():
         parser.error("输出长度至少为 2 且必须小于总上下文长度")
     if args.max_num_batched_tokens < 1 or not 0 < args.gpu_memory_utilization <= 1:
         parser.error("prefill token 预算必须为正数，显存比例必须在 (0, 1] 内")
+    draft = args.draft_model.expanduser() if args.draft_model is not None else None
+    if args.speculative_tokens < 0 or (args.speculative_tokens and (draft is None or not draft.is_dir())):
+        parser.error("投机长度必须非负。启用投机时须提供有效的草稿模型目录")
+    if args.temperature != 0 and not args.temperature > 1e-10:
+        parser.error("temperature 必须为 0 或大于 1e-10")
 
     # 原版 CUDA Graph 以 16 为步长捕获大批次，预留能容纳最大测试 batch 的图。
     max_batch = (max(args.batch_sizes) + 15) // 16 * 16
@@ -88,9 +115,12 @@ def main():
         max_num_seqs=max_batch,
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        draft_model=str(draft) if draft is not None else None,
+        num_speculative_tokens=args.speculative_tokens,
+        adaptive_speculation=args.adaptive_speculation,
     )
     config = engine.model_runner.config
-    params = SamplingParams(temperature=0.6, max_tokens=args.output_tokens, ignore_eos=True)
+    params = SamplingParams(temperature=args.temperature, max_tokens=args.output_tokens, ignore_eos=True)
     vocab_limit = min(10000, config.hf_config.vocab_size)
     metadata = {
         "model": str(model),
@@ -101,6 +131,10 @@ def main():
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "max_num_batched_tokens": args.max_num_batched_tokens,
         "seed": args.seed,
+        "temperature": args.temperature,
+        "draft_model": str(draft) if args.speculative_tokens else None,
+        "speculative_tokens": args.speculative_tokens,
+        "adaptive_speculation": args.adaptive_speculation,
     }
     for batch_size in args.batch_sizes:
         for context_length in args.context_lengths:

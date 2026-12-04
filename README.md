@@ -65,6 +65,11 @@ Use `temperature=0` to compare greedy output IDs with the baseline. Use
 implementation supports batches on one CUDA device. It falls back to ordinary
 decoding if there is insufficient KV capacity for the candidates.
 
+Set `adaptive_speculation=True` to choose the length online up to
+`num_speculative_tokens`. The controller learns per-shape timing and accepted
+prefix lengths, and can choose zero candidates on expensive or low-acceptance
+workloads. It periodically retries candidates when the workload changes.
+
 ## Benchmark
 
 See `bench.py` for benchmark.

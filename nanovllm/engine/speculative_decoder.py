@@ -1,8 +1,10 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from time import perf_counter
 
 import torch
 
 from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.draft_policy import AdaptiveDraftPolicy
 from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
@@ -16,6 +18,10 @@ class SpeculationStats:
     accepted_tokens: int = 0
     speculative_output_tokens: int = 0
     fallback_tokens: int = 0
+    draft_seconds: float = 0.0
+    verification_seconds: float = 0.0
+    commit_seconds: float = 0.0
+    disabled_rounds: int = 0
 
 
 @dataclass(slots=True)
@@ -23,8 +29,9 @@ class Draft:
     seq: Sequence
     state: Sequence
     previous_cached_tokens: int
-    token_ids: list[int]
-    probabilities: torch.Tensor | None
+    limit: int
+    token_ids: list[int] = field(default_factory=list)
+    probabilities: list[torch.Tensor] = field(default_factory=list)
 
     def verification_sequence(self) -> Sequence:
         staged = Sequence(self.seq.token_ids + self.token_ids)
@@ -35,13 +42,14 @@ class Draft:
 
 
 class SpeculativeDecoder:
-    def __init__(self, draft_runner: ModelRunner, num_speculative_tokens: int):
+    def __init__(self, draft_runner: ModelRunner, num_speculative_tokens: int, *, adaptive: bool = False):
         self.draft_runner = draft_runner
         self.num_speculative_tokens = num_speculative_tokens
         config = draft_runner.config
         self.blocks = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.states: dict[int, Sequence] = {}
         self.stats = SpeculationStats()
+        self.policy = AdaptiveDraftPolicy(num_speculative_tokens) if adaptive else None
 
     def release(self, seq_id: int):
         state = self.states.pop(seq_id, None)
@@ -68,27 +76,57 @@ class SpeculativeDecoder:
             return None
         return state
 
-    def propose(self, seq: Sequence, state: Sequence, num_draft: int) -> Draft:
-        previous_cached = state.num_cached_tokens
-        proposals = []
-        probabilities = []
-        budget = self.draft_runner.config.max_num_batched_tokens
-        for _ in range(num_draft):
-            # 冷启动时补算整个前缀，正常投机轮仅补算上轮未写入草稿 KV 的 token。
-            while state.num_cached_tokens < len(state):
-                state.num_scheduled_tokens = min(budget, len(state) - state.num_cached_tokens)
-                logits = self.draft_runner.run_prefill_logits([state])[0]
+    def draft_logits(self, states: list[Sequence]) -> torch.Tensor:
+        # 每个位置上，将只差一个 token 的请求合成 decode 批次，复用草稿 CUDA Graph。
+        logits = {}
+        decode = [state for state in states if len(state) - state.num_cached_tokens == 1]
+        prefill = [state for state in states if len(state) - state.num_cached_tokens > 1]
+        if decode:
+            rows = self.draft_runner.run_decode_logits(decode)
+            for state, row in zip(decode, rows):
+                state.num_cached_tokens += 1
+                logits[state.seq_id] = row
+
+        while prefill:
+            remaining = self.draft_runner.config.max_num_batched_tokens
+            scheduled = []
+            for state in prefill:
+                if remaining == 0:
+                    break
+                state.num_scheduled_tokens = min(remaining, len(state) - state.num_cached_tokens)
+                remaining -= state.num_scheduled_tokens
+                scheduled.append(state)
+            rows = self.draft_runner.run_prefill_logits(scheduled)
+            for state, row in zip(scheduled, rows):
                 state.num_cached_tokens += state.num_scheduled_tokens
-            if seq.temperature == 0:
-                proposal = logits.argmax().item()
+                state.num_scheduled_tokens = 0
+                if state.num_cached_tokens == len(state):
+                    logits[state.seq_id] = row
+            prefill = [state for state in prefill if state.seq_id not in logits]
+        return torch.stack([logits[state.seq_id] for state in states])
+
+    def propose(self, drafts: list[Draft]):
+        pending = drafts
+        while pending:
+            logits = self.draft_logits([draft.state for draft in pending])
+            greedy = [draft.seq.temperature == 0 for draft in pending]
+            if all(greedy):
+                tokens = logits.argmax(dim=-1).tolist()
             else:
-                probs = torch.softmax(logits.float() / seq.temperature, dim=-1)
-                proposal = torch.multinomial(probs, 1).item()
-                probabilities.append(probs)
-            proposals.append(proposal)
-            state.append_token(proposal)
-        state.num_scheduled_tokens = 0
-        return Draft(seq, state, previous_cached, proposals, torch.stack(probabilities) if probabilities else None)
+                temperatures = torch.tensor(
+                    [draft.seq.temperature for draft in pending], device=logits.device,
+                )
+                mask = temperatures == 0
+                probs = torch.softmax(logits.float() / temperatures.masked_fill(mask, 1).unsqueeze(1), dim=-1)
+                sampled = torch.multinomial(probs, 1).squeeze(1)
+                tokens = torch.where(mask, logits.argmax(dim=-1), sampled).tolist()
+                for draft, row, is_greedy in zip(pending, probs, greedy):
+                    if not is_greedy:
+                        draft.probabilities.append(row)
+            for draft, token in zip(pending, tokens):
+                draft.token_ids.append(token)
+                draft.state.append_token(token)
+            pending = [draft for draft in pending if len(draft.token_ids) < draft.limit]
 
     def commit_draft(self, draft: Draft):
         seq, state = draft.seq, draft.state
@@ -107,35 +145,47 @@ class SpeculativeDecoder:
         fallback = []
         reserved = []
         drafts = []
+        draft_started = perf_counter()
+        max_lengths = [
+            max(0, min(self.num_speculative_tokens, seq.max_tokens - seq.num_completion_tokens - 1,
+                       self.draft_runner.config.max_model_len - len(seq)))
+            for seq in seqs
+        ]
+        profile = None
+        draft_length = self.num_speculative_tokens
+        if self.policy is not None:
+            profile = self.policy.profile(len(seqs), max(map(len, seqs)))
+            draft_length = self.policy.choose(profile, max(max_lengths))
         try:
-            for seq in seqs:
-                num_draft = min(
-                    self.num_speculative_tokens,
-                    seq.max_tokens - seq.num_completion_tokens - 1,
-                    self.draft_runner.config.max_model_len - len(seq),
-                )
+            for seq, max_length in zip(seqs, max_lengths):
+                num_draft = min(draft_length, max_length)
                 if num_draft > 0 and scheduler.block_manager.reserve(seq, len(seq) + num_draft):
                     reserved.append(seq)
                     state = self.reserve_draft(seq, num_draft)
                     if state is not None:
-                        drafts.append(self.propose(seq, state, num_draft))
+                        drafts.append(Draft(seq, state, state.num_cached_tokens, num_draft))
                         continue
                     scheduler.block_manager.trim_reserved(seq, len(seq))
                     reserved.pop()
-                self.release(seq.seq_id)
+                if self.policy is None:
+                    self.release(seq.seq_id)
                 fallback.append(seq)
+            self.propose(drafts)
+            draft_seconds = perf_counter() - draft_started
 
             samples = []
+            verification_started = perf_counter()
             if drafts:
                 staged = [draft.verification_sequence() for draft in drafts]
                 logits = target.run_prefill_logits(staged, all_positions=True)
                 for draft, rows in zip(drafts, logits.split([len(d.token_ids) + 1 for d in drafts])):
                     proposed_tokens = torch.tensor(draft.token_ids, device=rows.device)
-                    if draft.probabilities is None:
+                    if not draft.probabilities:
                         samples.append(verify_greedy(rows, proposed_tokens))
                     else:
                         probs = torch.softmax(rows.float() / draft.seq.temperature, dim=-1)
-                        samples.append(verify_sample(probs, draft.probabilities, proposed_tokens))
+                        samples.append(verify_sample(probs, torch.stack(draft.probabilities), proposed_tokens))
+            verification_seconds = perf_counter() - verification_started
             fallback_tokens = target.run(fallback, False) if fallback else []
         except BaseException:
             for seq in reserved:
@@ -143,15 +193,36 @@ class SpeculativeDecoder:
                 self.release(seq.seq_id)
             raise
 
+        commit_started = perf_counter()
         scheduler.postprocess(fallback, fallback_tokens, False)
+        if self.policy is not None:
+            for seq, token in zip(fallback, fallback_tokens):
+                state = self.states.get(seq.seq_id)
+                if seq.is_finished:
+                    self.release(seq.seq_id)
+                elif state is not None:
+                    # 暂停投机时保留已提交的草稿 KV，恢复后只补算期间新增的 token。
+                    state.append_token(token)
         self.stats.fallback_tokens += len(fallback_tokens)
         num_output_tokens = len(fallback_tokens)
+        verified = []
         for draft, sample in zip(drafts, samples):
             emitted = scheduler.commit_speculative(draft.seq, sample.token_ids)
             self.commit_draft(draft)
             self.stats.verified_requests += 1
             self.stats.proposed_tokens += len(draft.token_ids)
-            self.stats.accepted_tokens += min(sample.num_accepted, emitted)
+            accepted = min(sample.num_accepted, emitted)
+            self.stats.accepted_tokens += accepted
             self.stats.speculative_output_tokens += emitted
             num_output_tokens += emitted
+            verified.append((len(draft.token_ids), accepted))
+        self.stats.draft_seconds += draft_seconds
+        self.stats.verification_seconds += verification_seconds
+        completed_at = perf_counter()
+        self.stats.commit_seconds += completed_at - commit_started
+        if profile is not None:
+            self.stats.disabled_rounds += draft_length == 0
+            self.policy.observe(
+                profile, draft_length, completed_at - draft_started, num_output_tokens, len(seqs), verified,
+            )
         return num_output_tokens

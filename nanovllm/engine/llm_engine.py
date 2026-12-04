@@ -27,7 +27,7 @@ class LLMEngine:
             draft_config = Config(
                 config.draft_model, max_num_batched_tokens=config.max_num_batched_tokens,
                 max_num_seqs=config.max_num_seqs, max_model_len=config.max_model_len,
-                enforce_eager=True, kvcache_block_size=config.kvcache_block_size,
+                enforce_eager=config.enforce_eager, kvcache_block_size=config.kvcache_block_size,
             )
             draft_tokenizer = AutoTokenizer.from_pretrained(draft_config.model, use_fast=True)
             if (draft_config.hf_config.vocab_size != config.hf_config.vocab_size
@@ -50,7 +50,9 @@ class LLMEngine:
         self.scheduler = Scheduler(config)
         self.speculative_decoder = None
         if draft_config is not None:
-            self.speculative_decoder = SpeculativeDecoder(self.model_runner.draft_runner, config.num_speculative_tokens)
+            self.speculative_decoder = SpeculativeDecoder(
+                self.model_runner.draft_runner, config.num_speculative_tokens, adaptive=config.adaptive_speculation,
+            )
         atexit.register(self.exit)
 
     def exit(self):

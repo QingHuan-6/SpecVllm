@@ -10,6 +10,7 @@ from nanovllm.engine.ngram import lookup_ngram
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.speculative import verify_greedy, verify_sample
+from nanovllm.engine.structured import conforming_prefix, mask_logits, mask_verification_logits
 
 
 @dataclass(slots=True)
@@ -33,6 +34,7 @@ class Draft:
     limit: int
     token_ids: list[int] = field(default_factory=list)
     probabilities: list[torch.Tensor] = field(default_factory=list)
+    grammar: object | None = None
 
     def verification_sequence(self) -> Sequence:
         staged = Sequence(self.seq.token_ids + self.token_ids)
@@ -114,6 +116,7 @@ class SpeculativeDecoder:
         pending = drafts
         while pending:
             logits = self.draft_logits([draft.state for draft in pending])
+            mask_logits(logits, [draft.grammar for draft in pending])
             greedy = [draft.seq.temperature == 0 for draft in pending]
             if all(greedy):
                 tokens = logits.argmax(dim=-1).tolist()
@@ -129,9 +132,14 @@ class SpeculativeDecoder:
                     if not is_greedy:
                         draft.probabilities.append(row)
             for draft, token in zip(pending, tokens):
+                if draft.grammar is not None and not draft.grammar.accept_token(token):
+                    raise RuntimeError("The draft token does not conform to the request's grammar")
                 draft.token_ids.append(token)
                 draft.state.append_token(token)
-            pending = [draft for draft in pending if len(draft.token_ids) < draft.limit]
+            pending = [
+                draft for draft in pending
+                if len(draft.token_ids) < draft.limit and (draft.grammar is None or not draft.grammar.is_terminated())
+            ]
 
     def commit_draft(self, draft: Draft):
         seq, state = draft.seq, draft.state
@@ -169,7 +177,7 @@ class SpeculativeDecoder:
                 num_draft = min(draft_length, max_length)
                 ngram_tokens = []
                 if self.draft_runner is None and num_draft:
-                    ngram_tokens = lookup_ngram(seq.token_ids, num_draft)
+                    ngram_tokens = conforming_prefix(seq.grammar, lookup_ngram(seq.token_ids, num_draft))
                     num_draft = len(ngram_tokens)
                 if num_draft > 0 and scheduler.block_manager.reserve(seq, len(seq) + num_draft):
                     reserved.append(seq)
@@ -178,7 +186,8 @@ class SpeculativeDecoder:
                         continue
                     state = self.reserve_draft(seq, num_draft)
                     if state is not None:
-                        drafts.append(Draft(seq, state, state.num_cached_tokens, num_draft))
+                        grammar = seq.grammar.fork() if seq.grammar is not None else None
+                        drafts.append(Draft(seq, state, state.num_cached_tokens, num_draft, grammar=grammar))
                         continue
                     scheduler.block_manager.trim_reserved(seq, len(seq))
                     reserved.pop()
@@ -194,6 +203,7 @@ class SpeculativeDecoder:
                 staged = [draft.verification_sequence() for draft in drafts]
                 logits = target.run_verification_logits(staged)
                 for draft, rows in zip(drafts, logits.split([len(d.token_ids) + 1 for d in drafts])):
+                    mask_verification_logits(rows, draft.seq.grammar, draft.token_ids)
                     proposed_tokens = torch.tensor(draft.token_ids, device=rows.device)
                     if draft.seq.temperature == 0:
                         samples.append(verify_greedy(rows, proposed_tokens))

@@ -42,6 +42,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--eager", action="store_true")
+    parser.add_argument("--workload", choices=("dialogue", "code", "json"))
+    parser.add_argument("--constrained-json", action="store_true")
     parser.add_argument("--dataset", type=Path, default=Path(__file__).with_name("benchmarks") / "workloads.jsonl")
     args = parser.parse_args()
     if min(args.batch_size, args.output_tokens, args.repetitions) < 1:
@@ -56,14 +58,29 @@ def main():
         max_num_batched_tokens=1024, gpu_memory_utilization=0.72,
     )
     workloads = load_workloads(engine, args.dataset)
+    schemas = {}
+    if args.constrained_json:
+        for line in args.dataset.read_text(encoding="utf-8").splitlines():
+            example = json.loads(line)
+            if example["kind"] == "json":
+                schemas[example["id"]] = example["schema"]
     for kind, entries in workloads.items():
+        if args.workload and kind != args.workload:
+            continue
         for start in range(0, len(entries), args.batch_size):
             batch = entries[start:start + args.batch_size]
             if any(len(ids) + args.output_tokens > engine.model_runner.config.max_model_len for _, ids in batch):
                 raise ValueError("Workload exceeds max_model_len")
             for repetition in range(args.repetitions + 1):
                 torch.manual_seed(args.seed + repetition)
-                result = run_batch(engine, [ids for _, ids in batch], params, include_tokens=True)
+                batch_params = params
+                if args.constrained_json and kind == "json":
+                    batch_params = [
+                        SamplingParams(temperature=args.temperature, max_tokens=args.output_tokens,
+                                       json_schema=schemas[case_id])
+                        for case_id, _ in batch
+                    ]
+                result = run_batch(engine, [ids for _, ids in batch], batch_params, include_tokens=True)
                 if repetition == 0:
                     continue
                 for request, (case_id, ids) in zip(result["requests"], batch):
@@ -81,6 +98,7 @@ def main():
                     "speculative_tokens": args.speculative_tokens, "temperature": args.temperature,
                     "speculation_method": args.speculation_method,
                     "adaptive_speculation": args.adaptive_speculation,
+                    "constrained_json": args.constrained_json and kind == "json",
                     "mode": "eager" if args.eager else "cuda_graph",
                 } | result, ensure_ascii=False), flush=True)
 

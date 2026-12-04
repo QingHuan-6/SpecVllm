@@ -11,6 +11,7 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.speculative_decoder import SpeculativeDecoder
+from nanovllm.engine.structured import GrammarBackend
 
 
 # 推理总入口。负责接收请求、驱动调度与模型执行，并把结果还给调用者。
@@ -48,6 +49,7 @@ class LLMEngine:
         # ModelRunner 先按显存决定 KV 块数，Scheduler 再用这个块数建立分配表。
         self.model_runner = ModelRunner(config, 0, self.events, draft_config)
         self.scheduler = Scheduler(config)
+        self.grammar_backend = None
         self.speculative_decoder = None
         if config.num_speculative_tokens:
             self.speculative_decoder = SpeculativeDecoder(
@@ -73,6 +75,13 @@ class LLMEngine:
                 or len(prompt) + sampling_params.max_tokens > self.model_runner.config.max_model_len):
             raise ValueError("Speculative requests require a nonempty prompt and a generation budget within max_model_len")
         seq = Sequence(prompt, sampling_params)
+        if sampling_params.json_schema is not None:
+            config = self.model_runner.config
+            if config.tensor_parallel_size != 1:
+                raise ValueError("JSON Schema decoding requires tensor_parallel_size=1")
+            if self.grammar_backend is None:
+                self.grammar_backend = GrammarBackend(self.tokenizer, config.hf_config.vocab_size, config.eos)
+            seq.grammar = self.grammar_backend.matcher(sampling_params.json_schema)
         self.scheduler.add(seq)
 
     def step(self):

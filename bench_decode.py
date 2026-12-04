@@ -20,8 +20,9 @@ def run_batch(engine, prompts, params, *, include_tokens: bool = False):
     previous_stats = asdict(decoder.stats) if decoder is not None else None
     started = perf_counter()
     sequences = []
-    for prompt in prompts:
-        engine.add_request(prompt, params)
+    request_params = [params] * len(prompts) if isinstance(params, SamplingParams) else params
+    for prompt, sampling in zip(prompts, request_params, strict=True):
+        engine.add_request(prompt, sampling)
         sequences.append(engine.scheduler.waiting[-1])
 
     first_tokens = {}
@@ -37,12 +38,12 @@ def run_batch(engine, prompts, params, *, include_tokens: bool = False):
 
     elapsed = max(last_tokens.values())
     requests = []
-    for seq in sequences:
+    for seq, sampling in zip(sequences, request_params, strict=True):
         first = first_tokens[seq.seq_id]
         last = last_tokens[seq.seq_id]
         count = seq.num_completion_tokens
-        if not 1 <= count <= params.max_tokens or (params.ignore_eos and count != params.max_tokens):
-            raise RuntimeError(f"Expected {params.max_tokens} output tokens, got {count}")
+        if not 1 <= count <= sampling.max_tokens or (sampling.ignore_eos and count != sampling.max_tokens):
+            raise RuntimeError(f"Unexpected output length {count} for a {sampling.max_tokens}-token budget")
         request = {
             "output_tokens": count,
             "ttft_ms": first * 1000,

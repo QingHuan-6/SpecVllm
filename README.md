@@ -74,6 +74,11 @@ For a draft-model-free comparison, set `speculation_method="ngram"` and
 `num_speculative_tokens=4`. The engine proposes from repeats in the request's own
 token history.
 
+Install the JSON Schema support with `pip install '.[structured]'` and pass
+`SamplingParams(json_schema={"type": "object"})`. Ordinary generation and
+speculative generation apply the same request grammar. Each proposal round
+works on a copy of the accepted grammar state.
+
 ## Benchmark
 
 See `bench.py` for benchmark.

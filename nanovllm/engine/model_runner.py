@@ -6,6 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.structured import mask_logits
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
@@ -361,6 +362,7 @@ class ModelRunner:
             logits = self.run_model(input_ids, positions, is_prefill)
             if self.rank != 0:
                 return None
+            mask_logits(logits, [seq.grammar for seq in seqs])
             greedy = [seq.temperature == 0 for seq in seqs]
             if all(greedy):
                 return logits.argmax(dim=-1).tolist()

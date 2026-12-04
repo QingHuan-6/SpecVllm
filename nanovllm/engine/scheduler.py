@@ -124,8 +124,14 @@ class Scheduler:
             seq.first_output_time = seq.last_output_time
 
     def append_output_token(self, seq: Sequence, token_id: int) -> bool:
+        if seq.grammar is not None and not seq.grammar.accept_token(token_id):
+            raise RuntimeError("A committed token does not conform to the request's grammar")
         seq.append_token(token_id)
-        return (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens
+        return (
+            (seq.grammar is not None and seq.grammar.is_terminated())
+            or (not seq.ignore_eos and token_id == self.eos)
+            or seq.num_completion_tokens == seq.max_tokens
+        )
 
     def finish(self, seq: Sequence):
         seq.status = SequenceStatus.FINISHED

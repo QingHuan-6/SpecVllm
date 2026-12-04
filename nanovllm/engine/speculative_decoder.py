@@ -6,6 +6,7 @@ import torch
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.draft_policy import AdaptiveDraftPolicy
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.ngram import lookup_ngram
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.speculative import verify_greedy, verify_sample
@@ -27,7 +28,7 @@ class SpeculationStats:
 @dataclass(slots=True)
 class Draft:
     seq: Sequence
-    state: Sequence
+    state: Sequence | None
     previous_cached_tokens: int
     limit: int
     token_ids: list[int] = field(default_factory=list)
@@ -42,11 +43,13 @@ class Draft:
 
 
 class SpeculativeDecoder:
-    def __init__(self, draft_runner: ModelRunner, num_speculative_tokens: int, *, adaptive: bool = False):
+    def __init__(self, draft_runner: ModelRunner | None, num_speculative_tokens: int, *, adaptive: bool = False):
         self.draft_runner = draft_runner
         self.num_speculative_tokens = num_speculative_tokens
-        config = draft_runner.config
-        self.blocks = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        self.blocks = None
+        if draft_runner is not None:
+            config = draft_runner.config
+            self.blocks = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.states: dict[int, Sequence] = {}
         self.stats = SpeculationStats()
         self.policy = AdaptiveDraftPolicy(num_speculative_tokens) if adaptive else None
@@ -106,6 +109,8 @@ class SpeculativeDecoder:
         return torch.stack([logits[state.seq_id] for state in states])
 
     def propose(self, drafts: list[Draft]):
+        if self.draft_runner is None:
+            return
         pending = drafts
         while pending:
             logits = self.draft_logits([draft.state for draft in pending])
@@ -130,6 +135,8 @@ class SpeculativeDecoder:
 
     def commit_draft(self, draft: Draft):
         seq, state = draft.seq, draft.state
+        if state is None:
+            return
         if seq.is_finished:
             self.release(seq.seq_id)
             return
@@ -146,9 +153,10 @@ class SpeculativeDecoder:
         reserved = []
         drafts = []
         draft_started = perf_counter()
+        context_limit = self.draft_runner.config.max_model_len if self.draft_runner is not None else target.config.max_model_len
         max_lengths = [
             max(0, min(self.num_speculative_tokens, seq.max_tokens - seq.num_completion_tokens - 1,
-                       self.draft_runner.config.max_model_len - len(seq)))
+                       context_limit - len(seq)))
             for seq in seqs
         ]
         profile = None
@@ -159,8 +167,15 @@ class SpeculativeDecoder:
         try:
             for seq, max_length in zip(seqs, max_lengths):
                 num_draft = min(draft_length, max_length)
+                ngram_tokens = []
+                if self.draft_runner is None and num_draft:
+                    ngram_tokens = lookup_ngram(seq.token_ids, num_draft)
+                    num_draft = len(ngram_tokens)
                 if num_draft > 0 and scheduler.block_manager.reserve(seq, len(seq) + num_draft):
                     reserved.append(seq)
+                    if self.draft_runner is None:
+                        drafts.append(Draft(seq, None, 0, num_draft, ngram_tokens))
+                        continue
                     state = self.reserve_draft(seq, num_draft)
                     if state is not None:
                         drafts.append(Draft(seq, state, state.num_cached_tokens, num_draft))
@@ -177,14 +192,15 @@ class SpeculativeDecoder:
             verification_started = perf_counter()
             if drafts:
                 staged = [draft.verification_sequence() for draft in drafts]
-                logits = target.run_prefill_logits(staged, all_positions=True)
+                logits = target.run_verification_logits(staged)
                 for draft, rows in zip(drafts, logits.split([len(d.token_ids) + 1 for d in drafts])):
                     proposed_tokens = torch.tensor(draft.token_ids, device=rows.device)
-                    if not draft.probabilities:
+                    if draft.seq.temperature == 0:
                         samples.append(verify_greedy(rows, proposed_tokens))
                     else:
                         probs = torch.softmax(rows.float() / draft.seq.temperature, dim=-1)
-                        samples.append(verify_sample(probs, torch.stack(draft.probabilities), proposed_tokens))
+                        draft_probs = torch.stack(draft.probabilities) if draft.probabilities else None
+                        samples.append(verify_sample(probs, draft_probs, proposed_tokens))
             verification_seconds = perf_counter() - verification_started
             fallback_tokens = target.run(fallback, False) if fallback else []
         except BaseException:

@@ -33,6 +33,16 @@ class SpeculativeSamplerTest(unittest.TestCase):
             counts[result.token_ids[0]] += 1
         torch.testing.assert_close(counts / counts.sum(), target[0], atol=0.025, rtol=0.0)
 
+    def test_deterministic_ngram_draft_preserves_target_distribution(self):
+        target = torch.tensor([[0.15, 0.35, 0.50], [1.0, 0.0, 0.0]])
+        generator = torch.Generator().manual_seed(31)
+        proposal = torch.tensor([0])
+        counts = torch.zeros(3)
+        for _ in range(4000):
+            result = verify_sample(target, None, proposal, generator)
+            counts[result.token_ids[0]] += 1
+        torch.testing.assert_close(counts / counts.sum(), target[0], atol=0.025, rtol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,10 @@
 from collections import deque
+from time import perf_counter
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.slo_policy import SLOPolicy
 
 
 # 决定这一步哪些请求可以一起计算，并配合 BlockManager 分配缓存空间。
@@ -13,6 +15,8 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
+        self.policy = config.scheduling_policy
+        self.slo = SLOPolicy(config.ttft_slo_ms, config.tpot_slo_ms, self.block_size) if self.policy == "slo" else None
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -21,16 +25,30 @@ class Scheduler:
         return not self.waiting and not self.running
 
     def add(self, seq: Sequence):
+        seq.arrival_time = perf_counter()
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        prefer_prefill = self.policy == "prefill"
+        budget = self.max_num_batched_tokens
+        if self.slo is not None:
+            prefer_prefill, budget = self.slo.choose(self.waiting, self.running, budget, perf_counter())
+            self.waiting = deque(sorted(self.waiting, key=self.slo.waiting_deadline))
+            self.running = deque(sorted(self.running, key=lambda seq: seq.last_output_time))
+        for is_prefill in (prefer_prefill, not prefer_prefill):
+            scheduled = self.schedule_prefill(budget) if is_prefill else self.schedule_decode()
+            if scheduled:
+                return scheduled, is_prefill
+        raise RuntimeError("No request can advance with the available KV blocks")
+
+    def schedule_prefill(self, token_budget: int) -> list[Sequence]:
         scheduled_seqs = []
         num_batched_tokens = 0
 
         # 优先做 prefill。先计算已有输入的 K/V，处理到序列末尾时才能提交它的下一个 token。
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
-            remaining = self.max_num_batched_tokens - num_batched_tokens
+            remaining = token_budget - num_batched_tokens
             if remaining == 0:
                 break
             # 没有块表是首次分配或抢占后的重建。有块表则从上次处理完的 token 位置接着算。
@@ -54,10 +72,10 @@ class Scheduler:
                 self.running.append(seq)
             scheduled_seqs.append(seq)
 
-        # 只要选到了 prefill，这一步就整批做 prefill。当前实现将两个阶段分开执行。
-        if scheduled_seqs:
-            return scheduled_seqs, True
+        return scheduled_seqs
 
+    def schedule_decode(self) -> list[Sequence]:
+        scheduled_seqs = []
         # decode 每条请求只送入一个 token，借助历史 K/V 预测下一个。
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
@@ -74,10 +92,9 @@ class Scheduler:
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
-        assert scheduled_seqs
         # 把这一步选中的请求按原顺序放回队首。结束的请求由 postprocess 移除。
         self.running.extendleft(reversed(scheduled_seqs))
-        return scheduled_seqs, False
+        return scheduled_seqs
 
     # 抢占保留 token 列表并把请求放回等待队列，后面恢复时可复用仍命中的前缀块。
     def preempt(self, seq: Sequence):
@@ -95,8 +112,16 @@ class Scheduler:
             # 如果只处理了 prefill 的中间一段，模型虽然给了采样结果，但这里先跳过。
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
-            if self.append_output_token(seq, token_id):
+            finished = self.append_output_token(seq, token_id)
+            self.mark_output_time(seq)
+            if finished:
                 self.finish(seq)
+
+    @staticmethod
+    def mark_output_time(seq: Sequence):
+        seq.last_output_time = perf_counter()
+        if seq.first_output_time is None:
+            seq.first_output_time = seq.last_output_time
 
     def append_output_token(self, seq: Sequence, token_id: int) -> bool:
         seq.append_token(token_id)
@@ -111,8 +136,10 @@ class Scheduler:
         for emitted, token_id in enumerate(token_ids, 1):
             if self.append_output_token(seq, token_id):
                 self.block_manager.commit_reserved(seq, len(seq) - 1)
+                self.mark_output_time(seq)
                 self.finish(seq)
                 return emitted
         # 最后一个输出是下轮的输入。它后面的暂存 KV 可以回收。
         self.block_manager.commit_reserved(seq, len(seq) - 1)
+        self.mark_output_time(seq)
         return len(token_ids)

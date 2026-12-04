@@ -73,9 +73,10 @@ class Attention(nn.Module):
                                        max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
-        # decode 每条请求只有一个查询位置，按块表和有效长度读取此前的 K/V。causal=True 保证只看当前位置及以前。
+        # 普通 decode 每条请求查询一个位置。投机验证也可用该路径一次查询多个位置。
         else:    # decode
-            o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables, 
-                                        softmax_scale=self.scale, causal=True)
+            query = q.reshape(-1, context.decode_query_len, q.size(-2), q.size(-1))
+            o = flash_attn_with_kvcache(query, k_cache, v_cache,
+                                        cache_seqlens=context.context_lens, block_table=context.block_tables,
+                                        softmax_scale=self.scale, causal=True).reshape_as(q)
         return o

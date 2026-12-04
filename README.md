@@ -70,6 +70,10 @@ Set `adaptive_speculation=True` to choose the length online up to
 prefix lengths, and can choose zero candidates on expensive or low-acceptance
 workloads. It periodically retries candidates when the workload changes.
 
+For a draft-model-free comparison, set `speculation_method="ngram"` and
+`num_speculative_tokens=4`. The engine proposes from repeats in the request's own
+token history.
+
 ## Benchmark
 
 See `bench.py` for benchmark.

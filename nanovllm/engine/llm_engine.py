@@ -23,7 +23,7 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         draft_config = None
-        if config.num_speculative_tokens:
+        if config.num_speculative_tokens and config.speculation_method == "draft_model":
             draft_config = Config(
                 config.draft_model, max_num_batched_tokens=config.max_num_batched_tokens,
                 max_num_seqs=config.max_num_seqs, max_model_len=config.max_model_len,
@@ -49,7 +49,7 @@ class LLMEngine:
         self.model_runner = ModelRunner(config, 0, self.events, draft_config)
         self.scheduler = Scheduler(config)
         self.speculative_decoder = None
-        if draft_config is not None:
+        if config.num_speculative_tokens:
             self.speculative_decoder = SpeculativeDecoder(
                 self.model_runner.draft_runner, config.num_speculative_tokens, adaptive=config.adaptive_speculation,
             )
@@ -77,6 +77,7 @@ class LLMEngine:
 
     def step(self):
         # 一次 step 只执行一个批次。调度器先选请求，GPU 再前向并采样，最后更新请求状态。
+        started = perf_counter()
         seqs, is_prefill = self.scheduler.schedule()
         if self.speculative_decoder is not None:
             self.speculative_decoder.release_inactive(self.scheduler)
@@ -87,6 +88,8 @@ class LLMEngine:
         else:
             token_ids = self.model_runner.call("run", seqs, is_prefill)
             self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        if self.scheduler.slo is not None:
+            self.scheduler.slo.observe(is_prefill, len(seqs), num_tokens, perf_counter() - started)
         # 当前接口只在请求结束的那一步返回它的完整结果。
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens

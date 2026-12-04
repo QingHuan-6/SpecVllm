@@ -34,6 +34,7 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--draft-model", type=Path)
     parser.add_argument("--speculative-tokens", type=int, default=0)
+    parser.add_argument("--speculation-method", choices=("draft_model", "ngram"), default="draft_model")
     parser.add_argument("--adaptive-speculation", action="store_true")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--output-tokens", type=int, default=96)
@@ -50,7 +51,7 @@ def main():
     draft = str(args.draft_model.expanduser()) if args.draft_model else None
     engine = LLM(
         str(args.model.expanduser()), draft_model=draft, num_speculative_tokens=args.speculative_tokens,
-        adaptive_speculation=args.adaptive_speculation,
+        adaptive_speculation=args.adaptive_speculation, speculation_method=args.speculation_method,
         enforce_eager=args.eager, max_model_len=2048, max_num_seqs=max_batch,
         max_num_batched_tokens=1024, gpu_memory_utilization=0.72,
     )
@@ -78,6 +79,7 @@ def main():
                 print(json.dumps({
                     "workload": kind, "repetition": repetition, "batch_size": len(batch),
                     "speculative_tokens": args.speculative_tokens, "temperature": args.temperature,
+                    "speculation_method": args.speculation_method,
                     "adaptive_speculation": args.adaptive_speculation,
                     "mode": "eager" if args.eager else "cuda_graph",
                 } | result, ensure_ascii=False), flush=True)

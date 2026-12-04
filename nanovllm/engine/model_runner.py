@@ -32,6 +32,8 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self.draft_runner = None
+        self.verification_graphs = {}
+        self.verification_graph_pool = None
 
         # 一个 rank 对应一张 GPU。NCCL 用来在张量并行的 GPU 之间交换数据。
         if initialize_process_group:
@@ -229,26 +231,28 @@ class ModelRunner:
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions
 
-    # 每条请求只输入刚采样出来的最后一个 token。它的 K/V 写入末尾，查询可读取整个有效历史。
-    def prepare_decode(self, seqs: list[Sequence]):
+    # 普通解码输入最后一个 token。验证批次按相同长度输入最后一个 token 和候选序列。
+    def prepare_decode(self, seqs: list[Sequence], query_len: int = 1):
         input_ids = []
         positions = []
         slot_mapping = []
         context_lens = []
         for seq in seqs:
-            input_ids.append(seq.last_token)
-            position = len(seq) - 1
-            positions.append(position)
+            start = len(seq) - query_len
+            input_ids.extend([seq.last_token] if query_len == 1 else seq[start:])
+            positions.extend(range(start, len(seq)))
             context_lens.append(len(seq))
             # 绝对位置用于 RoPE，slot_mapping 用于写显存，二者在分页布局下通常不同。
-            logical_block, offset = divmod(position, self.block_size)
-            slot_mapping.append(seq.block_table[logical_block] * self.block_size + offset)
+            for position in range(start, len(seq)):
+                logical_block, offset = divmod(position, self.block_size)
+                slot_mapping.append(seq.block_table[logical_block] * self.block_size + offset)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables,
+                    decode_query_len=query_len)
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
@@ -270,6 +274,61 @@ class ModelRunner:
         try:
             input_ids, positions = self.prepare_decode(seqs)
             return self.run_model(input_ids, positions, False)
+        finally:
+            reset_context()
+
+    @torch.inference_mode()
+    def run_verification_logits(self, seqs: list[Sequence]):
+        query_len = seqs[0].num_scheduled_tokens
+        if (self.enforce_eager or len(seqs) > 16 or query_len not in (2, 3, 5, 9)
+                or any(seq.num_scheduled_tokens != query_len for seq in seqs)):
+            return self.run_prefill_logits(seqs, all_positions=True)
+
+        batch_size = len(seqs)
+        graph_batch = 1 << (batch_size - 1).bit_length()
+        key = (graph_batch, query_len)
+        if key not in self.verification_graphs:
+            self.capture_verification_graph(graph_batch, query_len)
+        graph, buffers = self.verification_graphs[key]
+        try:
+            input_ids, positions = self.prepare_decode(seqs, query_len)
+            size = input_ids.size(0)
+            context = get_context()
+            buffers["input_ids"][:size] = input_ids
+            buffers["positions"][:size] = positions
+            buffers["slot_mapping"].fill_(-1)
+            buffers["slot_mapping"][:size] = context.slot_mapping
+            buffers["context_lens"].fill_(query_len)
+            buffers["context_lens"][:batch_size] = context.context_lens
+            buffers["block_tables"][:batch_size, :context.block_tables.size(1)] = context.block_tables
+            graph.replay()
+            return self.model.compute_logits(buffers["outputs"][:size])
+        finally:
+            reset_context()
+
+    def capture_verification_graph(self, batch_size: int, query_len: int):
+        config = self.config
+        num_tokens = batch_size * query_len
+        max_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+        buffers = {
+            "input_ids": torch.zeros(num_tokens, dtype=torch.int64, device="cuda"),
+            "positions": torch.zeros(num_tokens, dtype=torch.int64, device="cuda"),
+            "slot_mapping": torch.full((num_tokens,), -1, dtype=torch.int32, device="cuda"),
+            "context_lens": torch.full((batch_size,), query_len, dtype=torch.int32, device="cuda"),
+            "block_tables": torch.zeros(batch_size, max_blocks, dtype=torch.int32, device="cuda"),
+            "outputs": torch.empty(num_tokens, config.hf_config.hidden_size, dtype=config.hf_config.dtype, device="cuda"),
+        }
+        graph = torch.cuda.CUDAGraph()
+        # 捕获时用有效的长度和块号，但禁止写入真实缓存。
+        set_context(False, slot_mapping=buffers["slot_mapping"], context_lens=buffers["context_lens"],
+                    block_tables=buffers["block_tables"], decode_query_len=query_len)
+        try:
+            self.model(buffers["input_ids"], buffers["positions"])
+            with torch.cuda.graph(graph, self.verification_graph_pool):
+                buffers["outputs"].copy_(self.model(buffers["input_ids"], buffers["positions"]))
+            if self.verification_graph_pool is None:
+                self.verification_graph_pool = graph.pool()
+            self.verification_graphs[batch_size, query_len] = (graph, buffers)
         finally:
             reset_context()
 

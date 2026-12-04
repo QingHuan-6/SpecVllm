@@ -19,6 +19,9 @@ class Sequence:
 
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
         self.seq_id = next(Sequence.counter)
+        self.arrival_time = 0.0
+        self.first_output_time = None
+        self.last_output_time = 0.0
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]

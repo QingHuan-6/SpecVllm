@@ -84,6 +84,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--draft-model", type=Path, help="投机解码使用的本地草稿模型目录")
     parser.add_argument("--speculative-tokens", type=int, default=0)
+    parser.add_argument("--speculation-method", choices=("draft_model", "ngram"), default="draft_model")
     parser.add_argument("--adaptive-speculation", action="store_true")
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--eager", action="store_true", help="关闭 CUDA Graph")
@@ -101,7 +102,8 @@ def main():
     if args.max_num_batched_tokens < 1 or not 0 < args.gpu_memory_utilization <= 1:
         parser.error("prefill token 预算必须为正数，显存比例必须在 (0, 1] 内")
     draft = args.draft_model.expanduser() if args.draft_model is not None else None
-    if args.speculative_tokens < 0 or (args.speculative_tokens and (draft is None or not draft.is_dir())):
+    if args.speculative_tokens < 0 or (args.speculative_tokens and args.speculation_method == "draft_model"
+                                      and (draft is None or not draft.is_dir())):
         parser.error("投机长度必须非负。启用投机时须提供有效的草稿模型目录")
     if args.temperature != 0 and not args.temperature > 1e-10:
         parser.error("temperature 必须为 0 或大于 1e-10")
@@ -117,6 +119,7 @@ def main():
         gpu_memory_utilization=args.gpu_memory_utilization,
         draft_model=str(draft) if draft is not None else None,
         num_speculative_tokens=args.speculative_tokens,
+        speculation_method=args.speculation_method,
         adaptive_speculation=args.adaptive_speculation,
     )
     config = engine.model_runner.config
@@ -134,6 +137,7 @@ def main():
         "temperature": args.temperature,
         "draft_model": str(draft) if args.speculative_tokens else None,
         "speculative_tokens": args.speculative_tokens,
+        "speculation_method": args.speculation_method,
         "adaptive_speculation": args.adaptive_speculation,
     }
     for batch_size in args.batch_sizes:

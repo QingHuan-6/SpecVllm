@@ -23,7 +23,11 @@ class Config:
     num_kvcache_blocks: int = -1
     draft_model: str | None = None
     num_speculative_tokens: int = 0
+    speculation_method: str = "draft_model"
     adaptive_speculation: bool = False
+    scheduling_policy: str = "prefill"
+    ttft_slo_ms: float = 500.0
+    tpot_slo_ms: float = 50.0
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -33,7 +37,15 @@ class Config:
             raise ValueError("num_speculative_tokens must be nonnegative")
         if self.adaptive_speculation and not self.num_speculative_tokens:
             raise ValueError("Adaptive speculation requires a positive draft length limit")
-        if self.num_speculative_tokens and (not self.draft_model or self.tensor_parallel_size != 1):
-            raise ValueError("Speculative decoding requires a draft_model and tensor_parallel_size=1")
+        if self.speculation_method not in ("draft_model", "ngram"):
+            raise ValueError("speculation_method must be draft_model or ngram")
+        if self.num_speculative_tokens and self.tensor_parallel_size != 1:
+            raise ValueError("Speculative decoding requires tensor_parallel_size=1")
+        if self.num_speculative_tokens and self.speculation_method == "draft_model" and not self.draft_model:
+            raise ValueError("Neural speculation requires a draft_model")
+        if self.scheduling_policy not in ("prefill", "decode", "slo"):
+            raise ValueError("scheduling_policy must be prefill, decode or slo")
+        if not (self.ttft_slo_ms > 0 and self.tpot_slo_ms > 0):
+            raise ValueError("TTFT and TPOT budgets must be positive")
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

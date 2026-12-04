@@ -15,7 +15,7 @@ class FakeRunner:
         self.predict = predict
         self.config = SimpleNamespace(
             num_kvcache_blocks=num_blocks, kvcache_block_size=4, max_model_len=64,
-            max_num_batched_tokens=16, max_num_seqs=4, eos=3,
+            max_num_batched_tokens=16, max_num_seqs=4, eos=3, scheduling_policy="prefill",
         )
         self.verification_batches = []
 
@@ -33,6 +33,9 @@ class FakeRunner:
 
     def run_decode_logits(self, seqs):
         return torch.nn.functional.one_hot(torch.tensor(self.run(seqs, False)), 8)
+
+    def run_verification_logits(self, seqs):
+        return self.run_prefill_logits(seqs, all_positions=True)
 
 
 class SpeculativeDecoderTest(unittest.TestCase):
@@ -106,6 +109,21 @@ class SpeculativeDecoderTest(unittest.TestCase):
             self.assertEqual(seq.completion_token_ids, [1] * 8)
             self.assertEqual(decoder.stats.disabled_rounds, 1)
             self.assertFalse(decoder.states)
+
+    def test_ngram_proposes_without_a_draft_model(self):
+        with patch.object(Sequence, "block_size", 4):
+            target = FakeRunner(lambda pos: 1)
+            decoder = SpeculativeDecoder(None, num_speculative_tokens=3)
+            scheduler = Scheduler(target.config)
+            seq = Sequence([1] * 5, SamplingParams(temperature=0, max_tokens=8))
+            scheduler.add(seq)
+            scheduled, prefill = scheduler.schedule()
+            scheduler.postprocess(scheduled, target.run(scheduled, prefill), prefill)
+
+            self.assertEqual(self.decode(decoder, scheduler, target), 2)
+            self.assertEqual(decoder.stats.proposed_tokens, 1)
+            self.assertEqual(decoder.stats.accepted_tokens, 1)
+            self.assertEqual(seq.completion_token_ids, [1, 1, 1])
 
 
 if __name__ == "__main__":

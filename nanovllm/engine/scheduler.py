@@ -95,9 +95,24 @@ class Scheduler:
             # 如果只处理了 prefill 的中间一段，模型虽然给了采样结果，但这里先跳过。
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
-            seq.append_token(token_id)
-            # 遇到结束 token（EOS）或达到最大输出长度时，释放请求持有的缓存块。
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
-                seq.status = SequenceStatus.FINISHED
-                self.block_manager.deallocate(seq)
-                self.running.remove(seq)
+            if self.append_output_token(seq, token_id):
+                self.finish(seq)
+
+    def append_output_token(self, seq: Sequence, token_id: int) -> bool:
+        seq.append_token(token_id)
+        return (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens
+
+    def finish(self, seq: Sequence):
+        seq.status = SequenceStatus.FINISHED
+        self.block_manager.deallocate(seq)
+        self.running.remove(seq)
+
+    def commit_speculative(self, seq: Sequence, token_ids: list[int]) -> int:
+        for emitted, token_id in enumerate(token_ids, 1):
+            if self.append_output_token(seq, token_id):
+                self.block_manager.commit_reserved(seq, len(seq) - 1)
+                self.finish(seq)
+                return emitted
+        # 最后一个输出是下轮的输入。它后面的暂存 KV 可以回收。
+        self.block_manager.commit_reserved(seq, len(seq) - 1)
+        return len(token_ids)

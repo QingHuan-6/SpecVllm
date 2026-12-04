@@ -43,6 +43,28 @@ outputs = llm.generate(prompts, sampling_params)
 outputs[0]["text"]
 ```
 
+## Fixed-length speculative decoding
+
+Use local Qwen3 checkpoints with matching token IDs and EOS. The target and
+draft models share one CUDA device budget and maintain separate KV caches.
+
+```python
+from nanovllm import LLM, SamplingParams
+
+llm = LLM(
+    "/path/to/Qwen3-1.7B",
+    draft_model="/path/to/Qwen3-0.6B",
+    num_speculative_tokens=4,
+    tensor_parallel_size=1,
+)
+outputs = llm.generate(["Explain why the sky looks blue."], SamplingParams(temperature=0.6))
+```
+
+Use `temperature=0` to compare greedy output IDs with the baseline. Use
+`num_speculative_tokens=0` to run ordinary autoregressive decoding. This
+implementation supports batches on one CUDA device. It falls back to ordinary
+decoding if there is insufficient KV capacity for the candidates.
+
 ## Benchmark
 
 See `bench.py` for benchmark.

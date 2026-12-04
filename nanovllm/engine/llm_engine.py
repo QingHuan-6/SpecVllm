@@ -10,6 +10,7 @@ from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.speculative_decoder import SpeculativeDecoder
 
 
 # 推理总入口。负责接收请求、驱动调度与模型执行，并把结果还给调用者。
@@ -19,6 +20,20 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
+        config.eos = self.tokenizer.eos_token_id
+        draft_config = None
+        if config.num_speculative_tokens:
+            draft_config = Config(
+                config.draft_model, max_num_batched_tokens=config.max_num_batched_tokens,
+                max_num_seqs=config.max_num_seqs, max_model_len=config.max_model_len,
+                enforce_eager=True, kvcache_block_size=config.kvcache_block_size,
+            )
+            draft_tokenizer = AutoTokenizer.from_pretrained(draft_config.model, use_fast=True)
+            if (draft_config.hf_config.vocab_size != config.hf_config.vocab_size
+                    or draft_tokenizer.eos_token_id != config.eos
+                    or draft_tokenizer.get_vocab() != self.tokenizer.get_vocab()):
+                raise ValueError("The target and draft models must use the same token ID mapping and EOS")
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
@@ -31,14 +46,18 @@ class LLMEngine:
             self.ps.append(process)
             self.events.append(event)
         # ModelRunner 先按显存决定 KV 块数，Scheduler 再用这个块数建立分配表。
-        self.model_runner = ModelRunner(config, 0, self.events)
-        self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-        config.eos = self.tokenizer.eos_token_id
+        self.model_runner = ModelRunner(config, 0, self.events, draft_config)
         self.scheduler = Scheduler(config)
+        self.speculative_decoder = None
+        if draft_config is not None:
+            self.speculative_decoder = SpeculativeDecoder(self.model_runner.draft_runner, config.num_speculative_tokens)
         atexit.register(self.exit)
 
     def exit(self):
+        if not hasattr(self, "model_runner"):
+            return
         self.model_runner.call("exit")
+        self.speculative_decoder = None
         del self.model_runner
         for p in self.ps:
             p.join()
@@ -47,16 +66,25 @@ class LLMEngine:
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
+        if self.speculative_decoder is not None and (
+                not prompt or sampling_params.max_tokens < 1
+                or len(prompt) + sampling_params.max_tokens > self.model_runner.config.max_model_len):
+            raise ValueError("Speculative requests require a nonempty prompt and a generation budget within max_model_len")
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
 
     def step(self):
         # 一次 step 只执行一个批次。调度器先选请求，GPU 再前向并采样，最后更新请求状态。
         seqs, is_prefill = self.scheduler.schedule()
+        if self.speculative_decoder is not None:
+            self.speculative_decoder.release_inactive(self.scheduler)
         # 这项统计供进度条使用。prefill 返回正的输入 token 数，decode 用负的序列数标记阶段。
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        if self.speculative_decoder is not None and not is_prefill:
+            num_tokens = -self.speculative_decoder.decode(seqs, self.model_runner, self.scheduler)
+        else:
+            token_ids = self.model_runner.call("run", seqs, is_prefill)
+            self.scheduler.postprocess(seqs, token_ids, is_prefill)
         # 当前接口只在请求结束的那一步返回它的完整结果。
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens

@@ -56,9 +56,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         assert not bias
         super().__init__(num_embeddings, embedding_dim)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, *, all_positions: bool = False):
         context = get_context()
-        if context.is_prefill:
+        if context.is_prefill and not all_positions:
             # prefill 批次含多个位置，原版只取每条请求当前片段最后一行，用它预测下一个 token。
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()

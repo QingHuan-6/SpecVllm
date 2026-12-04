@@ -15,7 +15,15 @@ from nanovllm.utils.loader import load_model
 # 把一批请求变成 GPU 能处理的张量，运行 Qwen3，并把采样到的 token 交回引擎。
 class ModelRunner:
 
-    def __init__(self, config: Config, rank: int, event: Event | list[Event]):
+    def __init__(
+        self,
+        config: Config,
+        rank: int,
+        event: Event | list[Event],
+        draft_config: Config | None = None,
+        *,
+        initialize_process_group: bool = True,
+    ):
         self.config = config
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
@@ -23,23 +31,37 @@ class ModelRunner:
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
+        self.draft_runner = None
 
         # 一个 rank 对应一张 GPU。NCCL 用来在张量并行的 GPU 之间交换数据。
-        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
+        if initialize_process_group:
+            dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
-        torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
-        load_model(self.model, config.model)
-        self.sampler = Sampler()
-        # 先测预热时的显存峰值，再决定给 KV 池留多少显存。
-        self.warmup_model()
-        self.allocate_kv_cache()
-        if not self.enforce_eager:
-            self.capture_cudagraph()
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
+        default_device = torch.get_default_device()
+        try:
+            torch.set_default_dtype(hf_config.dtype)
+            torch.set_default_device("cuda")
+            self.model = Qwen3ForCausalLM(hf_config)
+            load_model(self.model, config.model)
+            self.sampler = Sampler()
+            # 先测预热时的显存峰值，再决定给 KV 池留多少显存。
+            self.warmup_model()
+            self.warmup_workspace = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
+            if draft_config is not None:
+                self.draft_runner = ModelRunner(draft_config, rank, [], initialize_process_group=False)
+                self.allocate_shared_kv_cache()
+            elif initialize_process_group:
+                self.allocate_kv_cache()
+            if not self.enforce_eager:
+                self.capture_cudagraph()
+        except BaseException:
+            if initialize_process_group and self.world_size == 1:
+                dist.destroy_process_group()
+            raise
+        finally:
+            torch.set_default_device(default_device)
+            torch.set_default_dtype(default_dtype)
 
         # 多卡时，主进程用共享内存发送方法名和参数，通过 Event 唤醒工作进程。
         if self.world_size > 1:
@@ -105,21 +127,42 @@ class ModelRunner:
         self.run(seqs, True)
         torch.cuda.empty_cache()
 
-    def allocate_kv_cache(self):
-        config = self.config
-        hf_config = config.hf_config
-        free, total = torch.cuda.mem_get_info()
-        used = total - free
-        peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
-        current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+    def kv_block_shape(self):
+        hf_config = self.config.hf_config
         # KV 池形状为 [K/V, 层, 物理块, 块内位置, 当前 GPU 的 KV 头, 头维度]。
-        # block_bytes 含所有层的一块 K 和一块 V。每层 attention 获得它自己那一层的缓存视图。
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        return self.block_size, num_kv_heads, head_dim
+
+    def kv_block_bytes(self):
+        block_size, num_kv_heads, head_dim = self.kv_block_shape()
+        hf_config = self.config.hf_config
+        return 2 * hf_config.num_hidden_layers * block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+
+    def kv_budget(self, workspace: int):
+        free, total = torch.cuda.mem_get_info()
+        return int(total * self.config.gpu_memory_utilization - (total - free) - workspace)
+
+    def allocate_shared_kv_cache(self):
+        # 两模型权重已同时驻留。每个物理块预算同时包含目标和草稿各一个块。
+        draft = self.draft_runner
+        budget = self.kv_budget(max(self.warmup_workspace, draft.warmup_workspace))
+        num_blocks = budget // (self.kv_block_bytes() + draft.kv_block_bytes())
+        self.allocate_kv_cache(num_blocks)
+        draft.allocate_kv_cache(num_blocks)
+
+    def allocate_kv_cache(self, num_blocks: int | None = None):
+        config = self.config
+        hf_config = config.hf_config
+        if num_blocks is None:
+            num_blocks = self.kv_budget(self.warmup_workspace) // self.kv_block_bytes()
+        if num_blocks <= 0:
+            raise RuntimeError("GPU memory budget leaves no KV cache blocks")
+        config.num_kvcache_blocks = num_blocks
+        self.kv_cache = torch.empty(
+            2, hf_config.num_hidden_layers, num_blocks, *self.kv_block_shape(),
+            dtype=hf_config.dtype, device="cuda",
+        )
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -210,6 +253,16 @@ class ModelRunner:
         return temperatures
 
     @torch.inference_mode()
+    def run_prefill_logits(self, seqs: list[Sequence], *, all_positions: bool = False):
+        # 通过已有的分块 prefill 入口，一次前向读取历史 KV 并验证多个候选位置。
+        input_ids, positions = self.prepare_prefill(seqs)
+        try:
+            hidden_states = self.model(input_ids, positions)
+            return self.model.compute_logits(hidden_states, all_positions=all_positions)
+        finally:
+            reset_context()
+
+    @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         # eager 是直接执行前向。常用 decode 批次则复用已录制的 GPU 操作，减少 CPU 提交开销。
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
@@ -231,13 +284,23 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        # 多卡一起做前向，只有 rank 0 拿到完整词表的分数并完成采样。tolist() 将结果取回 CPU。
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
-        reset_context()
-        return token_ids
+        try:
+            input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+            # 多卡一起做前向，只有 rank 0 拿到完整词表的分数并完成采样。
+            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            logits = self.run_model(input_ids, positions, is_prefill)
+            if self.rank != 0:
+                return None
+            greedy = [seq.temperature == 0 for seq in seqs]
+            if all(greedy):
+                return logits.argmax(dim=-1).tolist()
+            if any(greedy):
+                mask = temperatures == 0
+                sampled = self.sampler(logits, temperatures.masked_fill(mask, 1))
+                return torch.where(mask, logits.argmax(dim=-1), sampled).tolist()
+            return self.sampler(logits, temperatures).tolist()
+        finally:
+            reset_context()
 
     @torch.inference_mode()
     def capture_cudagraph(self):

@@ -21,10 +21,16 @@ class Config:
     # KV 池按固定大小的块分配。实际块数由 ModelRunner 启动时算出。
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    draft_model: str | None = None
+    num_speculative_tokens: int = 0
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
+        if self.num_speculative_tokens < 0:
+            raise ValueError("num_speculative_tokens must be nonnegative")
+        if self.num_speculative_tokens and (not self.draft_model or self.tensor_parallel_size != 1):
+            raise ValueError("Speculative decoding requires a draft_model and tensor_parallel_size=1")
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

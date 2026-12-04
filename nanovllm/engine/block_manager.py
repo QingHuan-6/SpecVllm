@@ -117,6 +117,35 @@ class BlockManager:
         if len(seq) % self.block_size == 1:
             seq.block_table.append(self._allocate_block())
 
+    def reserve(self, seq: Sequence, token_count: int) -> bool:
+        """预留写入指定长度所需的物理块，显存不足时保持原块表。"""
+        required_blocks = (token_count + self.block_size - 1) // self.block_size
+        extra_blocks = required_blocks - len(seq.block_table)
+        if len(self.free_block_ids) < extra_blocks:
+            return False
+        for _ in range(extra_blocks):
+            seq.block_table.append(self._allocate_block())
+        return True
+
+    def trim_reserved(self, seq: Sequence, token_count: int):
+        """回收暂存候选占用的整块，部分块内的过期内容由有效长度屏蔽。"""
+        if token_count < seq.num_cached_tokens:
+            raise ValueError("Cannot release blocks belonging to the committed prefix")
+        keep_blocks = (token_count + self.block_size - 1) // self.block_size
+        while len(seq.block_table) > keep_blocks:
+            block_id = seq.block_table.pop()
+            block = self.blocks[block_id]
+            assert block.ref_count == 1 and block.hash == -1
+            block.ref_count = 0
+            self._deallocate_block(block_id)
+
+    def commit_reserved(self, seq: Sequence, cached_tokens: int):
+        self.trim_reserved(seq, cached_tokens)
+        seq.num_scheduled_tokens = cached_tokens - seq.num_cached_tokens
+        self.hash_blocks(seq)
+        seq.num_cached_tokens = cached_tokens
+        seq.num_scheduled_tokens = 0
+
     def hash_blocks(self, seq: Sequence):
         # 只把这一步刚写满的整块加入前缀索引。尾部没写满的块留给当前请求继续使用。
         start = seq.num_cached_tokens // self.block_size

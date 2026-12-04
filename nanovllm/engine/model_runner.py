@@ -6,10 +6,12 @@ from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.speculative_tree import TokenTree
 from nanovllm.engine.structured import mask_logits
+from nanovllm.layers.attention import store_kvcache
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
-from nanovllm.utils.context import set_context, get_context, reset_context
+from nanovllm.utils.context import TreeContext, set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 
 
@@ -277,6 +279,35 @@ class ModelRunner:
             return self.run_model(input_ids, positions, False)
         finally:
             reset_context()
+
+    @torch.inference_mode()
+    def run_tree_logits(self, seq: Sequence, tree: TokenTree):
+        prefix_length = seq.num_cached_tokens
+        prefix_blocks = (prefix_length + self.block_size - 1) // self.block_size
+        tree_context = TreeContext(
+            torch.tensor(seq.block_table[:prefix_blocks], device="cuda", dtype=torch.int64),
+            prefix_length,
+            tree.attention_mask(prefix_length).to("cuda"),
+        )
+        ids = torch.tensor(tree.token_ids, device="cuda", dtype=torch.int64)
+        positions = torch.tensor([prefix_length + depth for depth in tree.depths], device="cuda", dtype=torch.int64)
+        set_context(False, tree=tree_context)
+        try:
+            hidden = self.model(ids, positions)
+            return self.model.compute_logits(hidden), tree_context
+        finally:
+            reset_context()
+
+    @torch.inference_mode()
+    def store_tree_cache(self, seq: Sequence, tree: TreeContext, nodes: list[int]):
+        indices = torch.tensor(nodes, device="cuda", dtype=torch.int64)
+        slots = []
+        for position in range(seq.num_cached_tokens, seq.num_cached_tokens + len(nodes)):
+            block, offset = divmod(position, self.block_size)
+            slots.append(seq.block_table[block] * self.block_size + offset)
+        mapping = torch.tensor(slots, device="cuda", dtype=torch.int32)
+        for k, v, k_cache, v_cache in tree.updates:
+            store_kvcache(k.index_select(0, indices), v.index_select(0, indices), k_cache, v_cache, mapping)
 
     @torch.inference_mode()
     def run_verification_logits(self, seqs: list[Sequence]):

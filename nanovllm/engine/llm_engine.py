@@ -53,7 +53,8 @@ class LLMEngine:
         self.speculative_decoder = None
         if config.num_speculative_tokens:
             self.speculative_decoder = SpeculativeDecoder(
-                self.model_runner.draft_runner, config.num_speculative_tokens, adaptive=config.adaptive_speculation,
+                self.model_runner.draft_runner, config.num_speculative_tokens,
+                adaptive=config.adaptive_speculation, tree_verification=config.speculation_method == "ngram_tree",
             )
         atexit.register(self.exit)
 

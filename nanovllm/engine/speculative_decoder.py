@@ -6,10 +6,11 @@ import torch
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.draft_policy import AdaptiveDraftPolicy
 from nanovllm.engine.model_runner import ModelRunner
-from nanovllm.engine.ngram import lookup_ngram
+from nanovllm.engine.ngram import lookup_ngram, lookup_ngram_paths
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
-from nanovllm.engine.speculative import verify_greedy, verify_sample
+from nanovllm.engine.speculative import SpeculativeSample, verify_greedy, verify_sample
+from nanovllm.engine.speculative_tree import TokenTree, sample_tree
 from nanovllm.engine.structured import conforming_prefix, mask_logits, mask_verification_logits
 
 
@@ -35,6 +36,11 @@ class Draft:
     token_ids: list[int] = field(default_factory=list)
     probabilities: list[torch.Tensor] = field(default_factory=list)
     grammar: object | None = None
+    tree: TokenTree | None = None
+
+    @property
+    def proposal_count(self):
+        return len(self.token_ids) if self.tree is None else len(self.tree.token_ids) - 1
 
     def verification_sequence(self) -> Sequence:
         staged = Sequence(self.seq.token_ids + self.token_ids)
@@ -45,9 +51,13 @@ class Draft:
 
 
 class SpeculativeDecoder:
-    def __init__(self, draft_runner: ModelRunner | None, num_speculative_tokens: int, *, adaptive: bool = False):
+    def __init__(
+        self, draft_runner: ModelRunner | None, num_speculative_tokens: int,
+        *, adaptive: bool = False, tree_verification: bool = False,
+    ):
         self.draft_runner = draft_runner
         self.num_speculative_tokens = num_speculative_tokens
+        self.tree_verification = tree_verification
         self.blocks = None
         if draft_runner is not None:
             config = draft_runner.config
@@ -176,13 +186,19 @@ class SpeculativeDecoder:
             for seq, max_length in zip(seqs, max_lengths):
                 num_draft = min(draft_length, max_length)
                 ngram_tokens = []
-                if self.draft_runner is None and num_draft:
+                tree = None
+                if self.tree_verification and num_draft:
+                    paths = lookup_ngram_paths(seq.token_ids, num_draft, max_paths=4)
+                    paths = [conforming_prefix(seq.grammar, path) for path in paths]
+                    tree = TokenTree.build(seq.last_token, paths, max_nodes=33)
+                    num_draft = max(tree.depths)
+                elif self.draft_runner is None and num_draft:
                     ngram_tokens = conforming_prefix(seq.grammar, lookup_ngram(seq.token_ids, num_draft))
                     num_draft = len(ngram_tokens)
                 if num_draft > 0 and scheduler.block_manager.reserve(seq, len(seq) + num_draft):
                     reserved.append(seq)
                     if self.draft_runner is None:
-                        drafts.append(Draft(seq, None, 0, num_draft, ngram_tokens))
+                        drafts.append(Draft(seq, None, 0, num_draft, ngram_tokens, tree=tree))
                         continue
                     state = self.reserve_draft(seq, num_draft)
                     if state is not None:
@@ -199,7 +215,17 @@ class SpeculativeDecoder:
 
             samples = []
             verification_started = perf_counter()
-            if drafts:
+            if self.tree_verification:
+                for draft in drafts:
+                    seq = draft.seq
+                    logits, cache = target.run_tree_logits(seq, draft.tree)
+                    sample = sample_tree(
+                        draft.tree, logits, seq.temperature, matcher=seq.grammar,
+                        eos=None if seq.ignore_eos else scheduler.eos,
+                    )
+                    target.store_tree_cache(seq, cache, sample.cache_nodes)
+                    samples.append(SpeculativeSample(sample.token_ids, sample.accepted_tokens))
+            elif drafts:
                 staged = [draft.verification_sequence() for draft in drafts]
                 logits = target.run_verification_logits(staged)
                 for draft, rows in zip(drafts, logits.split([len(d.token_ids) + 1 for d in drafts])):
@@ -236,12 +262,12 @@ class SpeculativeDecoder:
             emitted = scheduler.commit_speculative(draft.seq, sample.token_ids)
             self.commit_draft(draft)
             self.stats.verified_requests += 1
-            self.stats.proposed_tokens += len(draft.token_ids)
+            self.stats.proposed_tokens += draft.proposal_count
             accepted = min(sample.num_accepted, emitted)
             self.stats.accepted_tokens += accepted
             self.stats.speculative_output_tokens += emitted
             num_output_tokens += emitted
-            verified.append((len(draft.token_ids), accepted))
+            verified.append((max(draft.tree.depths) if draft.tree else len(draft.token_ids), accepted))
         self.stats.draft_seconds += draft_seconds
         self.stats.verification_seconds += verification_seconds
         completed_at = perf_counter()

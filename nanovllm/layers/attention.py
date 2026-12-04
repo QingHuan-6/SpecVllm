@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -63,6 +64,19 @@ class Attention(nn.Module):
         # Q 像查询，K 用来计算匹配程度，V 是按匹配权重汇总的内容。这里缓存 K/V 供后续 token 使用。
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
+        if context.tree is not None:
+            tree = context.tree
+            prefix_k = k_cache.index_select(0, tree.prefix_blocks).flatten(0, 1)[:tree.prefix_length]
+            prefix_v = v_cache.index_select(0, tree.prefix_blocks).flatten(0, 1)[:tree.prefix_length]
+            keys = torch.cat((prefix_k, k), dim=0).transpose(0, 1).unsqueeze(0)
+            values = torch.cat((prefix_v, v), dim=0).transpose(0, 1).unsqueeze(0)
+            result = F.scaled_dot_product_attention(
+                q.transpose(0, 1).unsqueeze(0), keys, values, attn_mask=tree.mask,
+                scale=self.scale, enable_gqa=self.num_heads != self.num_kv_heads,
+            )
+            # 分支 KV 暂存在独立张量，等目标模型选定路径后再写回分页缓存。
+            tree.updates.append((k, v, k_cache, v_cache))
+            return result.squeeze(0).transpose(0, 1)
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         # prefill 可同时计算多个新位置的注意力。已有历史时通过块表读取缓存，否则直接用本轮的 K/V。

@@ -37,8 +37,8 @@ class Config:
             raise ValueError("num_speculative_tokens must be nonnegative")
         if self.adaptive_speculation and not self.num_speculative_tokens:
             raise ValueError("Adaptive speculation requires a positive draft length limit")
-        if self.speculation_method not in ("draft_model", "ngram"):
-            raise ValueError("speculation_method must be draft_model or ngram")
+        if self.speculation_method not in ("draft_model", "ngram", "ngram_tree"):
+            raise ValueError("speculation_method must be draft_model, ngram or ngram_tree")
         if self.num_speculative_tokens and self.tensor_parallel_size != 1:
             raise ValueError("Speculative decoding requires tensor_parallel_size=1")
         if self.num_speculative_tokens and self.speculation_method == "draft_model" and not self.draft_model:

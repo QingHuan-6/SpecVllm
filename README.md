@@ -74,6 +74,10 @@ For a draft-model-free comparison, set `speculation_method="ngram"` and
 `num_speculative_tokens=4`. The engine proposes from repeats in the request's own
 token history.
 
+Use `speculation_method="ngram_tree"` to verify up to four historical
+continuations in one model forward for a request. The reference tree attention
+uses an explicit ancestor mask and commits KV for only the selected path.
+
 Install the JSON Schema support with `pip install '.[structured]'` and pass
 `SamplingParams(json_schema={"type": "object"})`. Ordinary generation and
 speculative generation apply the same request grammar. Each proposal round

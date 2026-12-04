@@ -105,7 +105,7 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--draft-model", type=Path)
     parser.add_argument("--speculative-tokens", type=int, default=0)
-    parser.add_argument("--speculation-method", choices=("draft_model", "ngram"), default="draft_model")
+    parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
     parser.add_argument("--adaptive-speculation", action="store_true")
     parser.add_argument("--policy", choices=("prefill", "decode", "slo"), required=True)
     parser.add_argument("--ttft-ms", type=float, default=500)

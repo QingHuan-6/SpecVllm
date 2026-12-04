@@ -85,7 +85,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--draft-model", type=Path, help="投机解码使用的本地草稿模型目录")
     parser.add_argument("--speculative-tokens", type=int, default=0)
-    parser.add_argument("--speculation-method", choices=("draft_model", "ngram"), default="draft_model")
+    parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
     parser.add_argument("--adaptive-speculation", action="store_true")
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--eager", action="store_true", help="关闭 CUDA Graph")

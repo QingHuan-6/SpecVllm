@@ -50,8 +50,10 @@ class ModelRunner:
             self.model = Qwen3ForCausalLM(hf_config)
             load_model(self.model, config.model)
             self.sampler = Sampler()
+            load_peak = torch.cuda.max_memory_allocated()
             # 先测预热时的显存峰值，再决定给 KV 池留多少显存。
             self.warmup_model()
+            warmup_peak = torch.cuda.max_memory_allocated()
             self.warmup_workspace = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
             if draft_config is not None:
                 self.draft_runner = ModelRunner(draft_config, rank, [], initialize_process_group=False)
@@ -62,6 +64,8 @@ class ModelRunner:
                 self.allocate_kv_cache()
             if initialize_process_group and not self.enforce_eager:
                 self.capture_cudagraph()
+            draft_peak = self.draft_runner.startup_peak_bytes if self.draft_runner is not None else 0
+            self.startup_peak_bytes = max(load_peak, warmup_peak, draft_peak, torch.cuda.max_memory_allocated())
         except BaseException:
             if initialize_process_group and self.world_size == 1:
                 dist.destroy_process_group()

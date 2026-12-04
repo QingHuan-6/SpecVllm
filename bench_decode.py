@@ -77,6 +77,7 @@ def run_batch(engine, prompts, params, *, include_tokens: bool = False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
+    parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4, 16])
     parser.add_argument("--context-lengths", nargs="+", type=int, default=[512, 2048, 8192],
                         help="输入和输出合计的 token 数")
@@ -114,8 +115,10 @@ def main():
 
     # 原版 CUDA Graph 以 16 为步长捕获大批次，预留能容纳最大测试 batch 的图。
     max_batch = (max(args.batch_sizes) + 15) // 16 * 16
+    torch.cuda.reset_peak_memory_stats()
     engine = LLM(
         str(model),
+        model_dtype=args.model_dtype,
         enforce_eager=args.eager,
         max_model_len=max(args.context_lengths),
         max_num_seqs=max_batch,
@@ -129,10 +132,16 @@ def main():
         speculation_method=args.speculation_method,
         adaptive_speculation=args.adaptive_speculation,
     )
+    startup_peak_mib = engine.model_runner.startup_peak_bytes / 2**20
     config = engine.model_runner.config
     runners = [engine.model_runner]
     if engine.model_runner.draft_runner is not None:
         runners.append(engine.model_runner.draft_runner)
+    weight_storages = {}
+    for runner in runners:
+        for param in runner.model.parameters():
+            storage = param.untyped_storage()
+            weight_storages[storage.data_ptr()] = storage.nbytes()
     params = SamplingParams(temperature=args.temperature, max_tokens=args.output_tokens, ignore_eos=True)
     vocab_limit = min(10000, config.hf_config.vocab_size)
     metadata = {
@@ -141,6 +150,10 @@ def main():
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "mode": "eager" if args.eager else "cuda_graph",
+        "weight_dtype": str(config.hf_config.dtype),
+        "weight_quantization": (getattr(config.hf_config, "quantization_config", None) or {}).get("quant_method"),
+        "weight_mib": sum(weight_storages.values()) / 2**20,
+        "startup_peak_mib": startup_peak_mib,
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "kv_cache_dtype": config.kv_cache_dtype,
         "yarn_factor": config.yarn_factor,

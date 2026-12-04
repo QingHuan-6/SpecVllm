@@ -92,6 +92,7 @@ def main():
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8", "fp8", "int4"), default="auto")
     parser.add_argument("--max-kv-cache-blocks", type=int)
+    parser.add_argument("--yarn-factor", type=float)
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
     args = parser.parse_args()
 
@@ -122,6 +123,7 @@ def main():
         gpu_memory_utilization=args.gpu_memory_utilization,
         kv_cache_dtype=args.kv_cache_dtype,
         max_kv_cache_blocks=args.max_kv_cache_blocks,
+        yarn_factor=args.yarn_factor,
         draft_model=str(draft) if draft is not None else None,
         num_speculative_tokens=args.speculative_tokens,
         speculation_method=args.speculation_method,
@@ -141,6 +143,7 @@ def main():
         "mode": "eager" if args.eager else "cuda_graph",
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "kv_cache_dtype": config.kv_cache_dtype,
+        "yarn_factor": config.yarn_factor,
         "kv_allocated_blocks": config.num_kvcache_blocks,
         "kv_block_bytes": engine.model_runner.kv_block_bytes(),
         "kv_pool_mib": sum(runner.config.num_kvcache_blocks * runner.kv_block_bytes() for runner in runners) / 2**20,

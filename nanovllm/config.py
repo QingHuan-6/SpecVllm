@@ -1,3 +1,4 @@
+import math
 import os
 from dataclasses import dataclass
 from transformers import AutoConfig
@@ -12,6 +13,8 @@ class Config:
     max_num_seqs: int = 512
     # 上下文长度配置上限。下面会根据模型配置缩小这个值。
     max_model_len: int = 4096
+    yarn_factor: float | None = None
+    yarn_original_positions: int = 32768
     # KV 缓存池按 GPU 总显存预算估算，还要扣掉模型和运行时占用。
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
@@ -54,4 +57,18 @@ class Config:
         if not (self.ttft_slo_ms > 0 and self.tpot_slo_ms > 0):
             raise ValueError("TTFT and TPOT budgets must be positive")
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if self.yarn_factor is not None:
+            if not math.isfinite(self.yarn_factor) or self.yarn_factor < 1 or self.yarn_original_positions < 1:
+                raise ValueError("YaRN requires a finite factor >= 1 and a positive original context length")
+            hf = self.hf_config
+            scaling = {
+                "rope_type": "yarn", "factor": self.yarn_factor,
+                "original_max_position_embeddings": self.yarn_original_positions,
+            }
+            if hasattr(hf, "rope_parameters"):
+                scaling["rope_theta"] = (hf.rope_parameters or {}).get("rope_theta", 1000000)
+                hf.rope_parameters = scaling
+            else:
+                hf.rope_scaling = scaling
+            hf.max_position_embeddings = min(self.max_model_len, int(self.yarn_original_positions * self.yarn_factor))
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

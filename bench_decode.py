@@ -78,6 +78,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
+    parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4, 16])
     parser.add_argument("--context-lengths", nargs="+", type=int, default=[512, 2048, 8192],
                         help="输入和输出合计的 token 数")
@@ -119,6 +120,7 @@ def main():
     engine = LLM(
         str(model),
         model_dtype=args.model_dtype,
+        weight_quantization=args.weight_quantization,
         enforce_eager=args.eager,
         max_model_len=max(args.context_lengths),
         max_num_seqs=max_batch,
@@ -151,7 +153,8 @@ def main():
         "cuda": torch.version.cuda,
         "mode": "eager" if args.eager else "cuda_graph",
         "weight_dtype": str(config.hf_config.dtype),
-        "weight_quantization": (getattr(config.hf_config, "quantization_config", None) or {}).get("quant_method"),
+        "weight_quantization": ("w8a8" if args.weight_quantization == "w8a8" else
+                                (getattr(config.hf_config, "quantization_config", None) or {}).get("quant_method")),
         "weight_mib": sum(weight_storages.values()) / 2**20,
         "startup_peak_mib": startup_peak_mib,
         "gpu_memory_utilization": args.gpu_memory_utilization,

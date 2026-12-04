@@ -27,6 +27,7 @@ class Qwen3Attention(nn.Module):
         rope_theta: float = 10000,
         rope_scaling: dict | None = None,
         awq: AWQConfig | None = None,
+        w8a8: bool = False,
     ) -> None:
         super().__init__()
         tp_size = dist.get_world_size()
@@ -49,12 +50,14 @@ class Qwen3Attention(nn.Module):
             self.total_num_kv_heads,
             bias=qkv_bias,
             awq=awq,
+            w8a8=w8a8,
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=False,
             awq=awq,
+            w8a8=w8a8,
         )
         if isinstance(rope_scaling, dict):
             rope_theta = rope_scaling.get("rope_theta", rope_theta)
@@ -106,6 +109,7 @@ class Qwen3MLP(nn.Module):
         intermediate_size: int,
         hidden_act: str,
         awq: AWQConfig | None = None,
+        w8a8: bool = False,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -113,12 +117,14 @@ class Qwen3MLP(nn.Module):
             [intermediate_size] * 2,
             bias=False,
             awq=awq,
+            w8a8=w8a8,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
             bias=False,
             awq=awq,
+            w8a8=w8a8,
         )
         assert hidden_act == "silu"
         self.act_fn = SiluAndMul()
@@ -136,6 +142,7 @@ class Qwen3DecoderLayer(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
+        *, w8a8: bool = False,
     ) -> None:
         super().__init__()
         awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None))
@@ -150,12 +157,14 @@ class Qwen3DecoderLayer(nn.Module):
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None),
             awq=awq,
+            w8a8=w8a8,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
             awq=awq,
+            w8a8=w8a8,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -182,10 +191,11 @@ class Qwen3Model(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
+        *, w8a8: bool = False,
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, w8a8=w8a8) for _ in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -214,10 +224,11 @@ class Qwen3ForCausalLM(nn.Module):
 
     def __init__(
         self,
-        config: Qwen3Config
+        config: Qwen3Config,
+        *, w8a8: bool = False,
     ) -> None:
         super().__init__()
-        self.model = Qwen3Model(config)
+        self.model = Qwen3Model(config, w8a8=w8a8)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         # 模型配置允许时，输入的词表查表和输出的词表投影共享同一份权重。
         if config.tie_word_embeddings:

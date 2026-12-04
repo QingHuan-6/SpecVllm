@@ -47,7 +47,7 @@ class ModelRunner:
         try:
             torch.set_default_dtype(hf_config.dtype)
             torch.set_default_device("cuda")
-            self.model = Qwen3ForCausalLM(hf_config)
+            self.model = Qwen3ForCausalLM(hf_config, w8a8=config.weight_quantization == "w8a8")
             load_model(self.model, config.model)
             self.sampler = Sampler()
             load_peak = torch.cuda.max_memory_allocated()

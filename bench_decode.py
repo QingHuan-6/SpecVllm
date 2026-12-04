@@ -90,6 +90,8 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--eager", action="store_true", help="关闭 CUDA Graph")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "int8", "fp8", "int4"), default="auto")
+    parser.add_argument("--max-kv-cache-blocks", type=int)
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
     args = parser.parse_args()
 
@@ -118,12 +120,17 @@ def main():
         max_num_seqs=max_batch,
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        kv_cache_dtype=args.kv_cache_dtype,
+        max_kv_cache_blocks=args.max_kv_cache_blocks,
         draft_model=str(draft) if draft is not None else None,
         num_speculative_tokens=args.speculative_tokens,
         speculation_method=args.speculation_method,
         adaptive_speculation=args.adaptive_speculation,
     )
     config = engine.model_runner.config
+    runners = [engine.model_runner]
+    if engine.model_runner.draft_runner is not None:
+        runners.append(engine.model_runner.draft_runner)
     params = SamplingParams(temperature=args.temperature, max_tokens=args.output_tokens, ignore_eos=True)
     vocab_limit = min(10000, config.hf_config.vocab_size)
     metadata = {
@@ -133,6 +140,10 @@ def main():
         "cuda": torch.version.cuda,
         "mode": "eager" if args.eager else "cuda_graph",
         "gpu_memory_utilization": args.gpu_memory_utilization,
+        "kv_cache_dtype": config.kv_cache_dtype,
+        "kv_allocated_blocks": config.num_kvcache_blocks,
+        "kv_block_bytes": engine.model_runner.kv_block_bytes(),
+        "kv_pool_mib": sum(runner.config.num_kvcache_blocks * runner.kv_block_bytes() for runner in runners) / 2**20,
         "max_num_batched_tokens": args.max_num_batched_tokens,
         "seed": args.seed,
         "temperature": args.temperature,

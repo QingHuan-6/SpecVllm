@@ -20,6 +20,8 @@ class Config:
     eos: int = -1
     # KV 池按固定大小的块分配。实际块数由 ModelRunner 启动时算出。
     kvcache_block_size: int = 256
+    kv_cache_dtype: str = "auto"
+    max_kv_cache_blocks: int | None = None
     num_kvcache_blocks: int = -1
     draft_model: str | None = None
     num_speculative_tokens: int = 0
@@ -32,6 +34,10 @@ class Config:
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
+        if self.kv_cache_dtype not in ("auto", "int8", "fp8", "int4"):
+            raise ValueError("kv_cache_dtype must be auto, int8, fp8 or int4")
+        if self.max_kv_cache_blocks is not None and self.max_kv_cache_blocks < 1:
+            raise ValueError("max_kv_cache_blocks must be positive")
         assert 1 <= self.tensor_parallel_size <= 8
         if self.num_speculative_tokens < 0:
             raise ValueError("num_speculative_tokens must be nonnegative")

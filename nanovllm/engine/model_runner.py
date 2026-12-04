@@ -8,7 +8,7 @@ from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.speculative_tree import TokenTree
 from nanovllm.engine.structured import mask_logits
-from nanovllm.layers.attention import store_kvcache
+from nanovllm.layers.quantized_kv import KV_STORAGE_DTYPES, storage_width
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import TreeContext, set_context, get_context, reset_context
@@ -144,7 +144,12 @@ class ModelRunner:
     def kv_block_bytes(self):
         block_size, num_kv_heads, head_dim = self.kv_block_shape()
         hf_config = self.config.hf_config
-        return 2 * hf_config.num_hidden_layers * block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        cache_format = self.config.kv_cache_dtype
+        cache_dtype = KV_STORAGE_DTYPES.get(cache_format, hf_config.dtype)
+        payload_bytes = storage_width(head_dim, cache_format) * cache_dtype.itemsize
+        if cache_format != "auto":
+            payload_bytes += torch.float32.itemsize
+        return 2 * hf_config.num_hidden_layers * block_size * num_kv_heads * payload_bytes
 
     def kv_budget(self, workspace: int):
         free, total = torch.cuda.mem_get_info()
@@ -163,18 +168,28 @@ class ModelRunner:
         hf_config = config.hf_config
         if num_blocks is None:
             num_blocks = self.kv_budget(self.warmup_workspace) // self.kv_block_bytes()
+        if config.max_kv_cache_blocks is not None:
+            num_blocks = min(num_blocks, config.max_kv_cache_blocks)
         if num_blocks <= 0:
             raise RuntimeError("GPU memory budget leaves no KV cache blocks")
         config.num_kvcache_blocks = num_blocks
+        block_size, kv_heads, head_dim = self.kv_block_shape()
+        cache_format = config.kv_cache_dtype
+        cache_dtype = KV_STORAGE_DTYPES.get(cache_format, hf_config.dtype)
+        shape = (2, hf_config.num_hidden_layers, num_blocks, block_size, kv_heads)
         self.kv_cache = torch.empty(
-            2, hf_config.num_hidden_layers, num_blocks, *self.kv_block_shape(),
-            dtype=hf_config.dtype, device="cuda",
+            *shape, storage_width(head_dim, cache_format), dtype=cache_dtype, device="cuda",
         )
+        self.kv_scales = torch.empty(*shape, dtype=torch.float32, device="cuda") if cache_format != "auto" else None
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                module.cache_format = cache_format
+                if self.kv_scales is not None:
+                    module.k_scale = self.kv_scales[0, layer_id]
+                    module.v_scale = self.kv_scales[1, layer_id]
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
@@ -183,6 +198,16 @@ class ModelRunner:
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
+
+    def cache_slots(self, seq: Sequence, start: int, end: int) -> list[int]:
+        slots = []
+        for block in range(start // self.block_size, (end + self.block_size - 1) // self.block_size):
+            logical_start = block * self.block_size
+            physical_start = seq.block_table[block] * self.block_size
+            slot_start = physical_start + max(0, start - logical_start)
+            slot_end = physical_start + min(self.block_size, end - logical_start)
+            slots.extend(range(slot_start, slot_end))
+        return slots
 
     # 把多条请求本轮要处理的片段接成一维数组，用累积长度标明各请求边界。
     # 例如 Q 长度为 3 和 2，cu_seqlens_q 就是 [0, 3, 5]。
@@ -195,6 +220,7 @@ class ModelRunner:
         max_seqlen_k = 0
         slot_mapping = []
         block_tables = None
+        cache_read_slots = None
         for seq in seqs:
             # Q 只来自这一步的新 token。K/V 还要覆盖前面已经写入缓存的 token。
             start = seq.num_cached_tokens
@@ -211,27 +237,26 @@ class ModelRunner:
                 continue
             # 块表把序列内块号转换为显存中的物理块号，再加块内偏移得到写入位置。
             # 例如物理块号为 6，块大小为 256，块内偏移为 3，slot 就是 6 × 256 + 3。
-            start_block = start // self.block_size
-            end_block = (end + self.block_size - 1) // self.block_size
-            for i in range(start_block, end_block):
-                slot_start = seq.block_table[i] * self.block_size
-                if i == start_block:
-                    slot_start += start % self.block_size
-                if i != end_block - 1:
-                    slot_end = seq.block_table[i] * self.block_size + self.block_size
-                else:
-                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
-                slot_mapping.extend(range(slot_start, slot_end))
+            slot_mapping.extend(self.cache_slots(seq, start, end))
         # K 比 Q 长，表示某些请求需要读之前缓存的前缀或 prefill 分块，因此要用块表。
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
-            block_tables = self.prepare_block_tables(seqs)
+            if self.config.kv_cache_dtype == "auto":
+                block_tables = self.prepare_block_tables(seqs)
+            else:
+                # 分块 prefill 将历史 KV 展开给高精度 varlen 内核。decode 直接读压缩的分页 KV。
+                read_slots = [
+                    slot for seq in seqs
+                    for slot in self.cache_slots(seq, 0, seq.num_cached_tokens + seq.num_scheduled_tokens)
+                ]
+                cache_read_slots = torch.tensor(read_slots, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         # 把这一步的索引交给 Context，所有 attention 层都会读取同一份索引。
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping,
+                    block_tables=block_tables, cache_read_slots=cache_read_slots)
         return input_ids, positions
 
     # 普通解码输入最后一个 token。验证批次按相同长度输入最后一个 token 和候选序列。
@@ -284,10 +309,14 @@ class ModelRunner:
     def run_tree_logits(self, seq: Sequence, tree: TokenTree):
         prefix_length = seq.num_cached_tokens
         prefix_blocks = (prefix_length + self.block_size - 1) // self.block_size
+        prefix_slots = None
+        if self.config.kv_cache_dtype != "auto":
+            prefix_slots = torch.tensor(self.cache_slots(seq, 0, prefix_length), device="cuda", dtype=torch.int64)
         tree_context = TreeContext(
             torch.tensor(seq.block_table[:prefix_blocks], device="cuda", dtype=torch.int64),
             prefix_length,
             tree.attention_mask(prefix_length).to("cuda"),
+            prefix_slots,
         )
         ids = torch.tensor(tree.token_ids, device="cuda", dtype=torch.int64)
         positions = torch.tensor([prefix_length + depth for depth in tree.depths], device="cuda", dtype=torch.int64)
@@ -301,13 +330,10 @@ class ModelRunner:
     @torch.inference_mode()
     def store_tree_cache(self, seq: Sequence, tree: TreeContext, nodes: list[int]):
         indices = torch.tensor(nodes, device="cuda", dtype=torch.int64)
-        slots = []
-        for position in range(seq.num_cached_tokens, seq.num_cached_tokens + len(nodes)):
-            block, offset = divmod(position, self.block_size)
-            slots.append(seq.block_table[block] * self.block_size + offset)
+        slots = self.cache_slots(seq, seq.num_cached_tokens, seq.num_cached_tokens + len(nodes))
         mapping = torch.tensor(slots, device="cuda", dtype=torch.int32)
-        for k, v, k_cache, v_cache in tree.updates:
-            store_kvcache(k.index_select(0, indices), v.index_select(0, indices), k_cache, v_cache, mapping)
+        for k, v, write_cache in tree.updates:
+            write_cache(k.index_select(0, indices), v.index_select(0, indices), mapping)
 
     @torch.inference_mode()
     def run_verification_logits(self, seqs: list[Sequence]):

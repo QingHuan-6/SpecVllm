@@ -70,9 +70,11 @@ class RotaryEmbedding(nn.Module):
         max_position_embeddings: int,
         base: float,
         yarn: YarnScaling | None = None,
+        compiled: bool = True,
     ) -> None:
         super().__init__()
         self.head_size = head_size
+        self.compiled = compiled
         assert rotary_dim == head_size
         # 不同通道使用不同的旋转频率。启动时预先计算所有位置的 cos/sin，前向直接查表。
         position_frequencies = base**(torch.arange(0, rotary_dim, 2, dtype=torch.float) / rotary_dim)
@@ -90,8 +92,7 @@ class RotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1).unsqueeze_(1)
         self.register_buffer("cos_sin_cache", cache, persistent=False)
 
-    @torch.compile
-    def forward(
+    def rotate(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
@@ -104,6 +105,12 @@ class RotaryEmbedding(nn.Module):
         key = apply_rotary_emb(key, cos, sin)
         return query, key
 
+    rotate_compiled = torch.compile(rotate)
+
+    def forward(self, positions, query, key):
+        operation = self.rotate_compiled if self.compiled else self.rotate
+        return operation(positions, query, key)
+
 
 @lru_cache(1)
 def get_rope(
@@ -112,6 +119,7 @@ def get_rope(
     max_position: int,
     base: float,
     yarn: YarnScaling | None = None,
+    compiled: bool = True,
 ):
-    rotary_emb = RotaryEmbedding(head_size, rotary_dim, max_position, base, yarn)
+    rotary_emb = RotaryEmbedding(head_size, rotary_dim, max_position, base, yarn, compiled)
     return rotary_emb

@@ -1,6 +1,16 @@
 import torch
 
 
+def apply_bitmask(xgrammar, logits, bitmask, indices):
+    # XGrammar 没有昇腾 kernel。参考后端在 CPU 上应用同一份约束位图。
+    if logits.device.type == "npu":
+        cpu_logits = logits.cpu()
+        xgrammar.apply_token_bitmask_inplace(cpu_logits, bitmask, indices=indices)
+        logits.copy_(cpu_logits)
+    else:
+        xgrammar.apply_token_bitmask_inplace(logits, bitmask.to(logits.device), indices=indices)
+
+
 class GrammarBackend:
     def __init__(self, tokenizer, vocab_size: int, eos: int):
         try:
@@ -28,7 +38,7 @@ def mask_logits(logits: torch.Tensor, matchers: list):
         if matcher is not None and matcher.fill_next_token_bitmask(bitmask, row)
     ]
     if indices:
-        xgrammar.apply_token_bitmask_inplace(logits, bitmask.to(logits.device), indices=indices)
+        apply_bitmask(xgrammar, logits, bitmask, indices)
 
 
 @torch.inference_mode()
@@ -48,7 +58,7 @@ def mask_verification_logits(logits: torch.Tensor, matcher, proposed_tokens: lis
         if row < len(proposed_tokens) and not state.accept_token(proposed_tokens[row]):
             raise RuntimeError("A proposed token does not conform to the request's grammar")
     if indices:
-        xgrammar.apply_token_bitmask_inplace(logits, bitmask.to(logits.device), indices=indices)
+        apply_bitmask(xgrammar, logits, bitmask, indices)
 
 
 def conforming_prefix(matcher, proposed_tokens: list[int]) -> list[int]:

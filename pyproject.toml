@@ -13,13 +13,12 @@ description = "a lightweight vLLM implementation built from scratch"
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "torch>=2.4.0",
-    "triton>=3.0.0",
     "transformers>=4.51.0",
-    "flash-attn",
     "xxhash",
 ]
 
 [project.optional-dependencies]
+cuda = ["triton>=3.0.0", "flash-attn"]
 structured = ["xgrammar>=0.2.8"]
 awq = ["vllm>=0.34,<0.35"]
 

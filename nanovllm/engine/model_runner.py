@@ -8,11 +8,10 @@ from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.speculative_tree import TokenTree
 from nanovllm.engine.structured import mask_logits
-from nanovllm.layers.quantized_kv import KV_STORAGE_DTYPES, storage_width
-from nanovllm.layers.sparse_kv import window_table
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import TreeContext, set_context, get_context, reset_context
+from nanovllm.utils.device import open_device
 from nanovllm.utils.loader import load_model
 
 
@@ -38,29 +37,34 @@ class ModelRunner:
         self.draft_runner = None
         self.verification_graphs = {}
         self.verification_graph_pool = None
+        self.runtime = open_device(config.backend, rank)
+        self.device = self.runtime.device
+        self.accelerator = self.runtime.api
 
-        # 一个 rank 对应一张 GPU。NCCL 用来在张量并行的 GPU 之间交换数据。
+        # 每个 rank 对应一张卡。昇腾参考模式以单卡使用 Gloo 初始化公共并行层。
         if initialize_process_group:
-            dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
-        torch.cuda.set_device(rank)
+            dist.init_process_group(self.runtime.distributed_backend, "tcp://localhost:2333",
+                                    world_size=self.world_size, rank=rank)
         default_dtype = torch.get_default_dtype()
         default_device = torch.get_default_device()
         try:
             torch.set_default_dtype(hf_config.dtype)
-            torch.set_default_device("cuda")
+            torch.set_default_device(self.device)
+            self.accelerator.reset_peak_memory_stats()
             self.model = Qwen3ForCausalLM(
                 hf_config, w8a8=config.weight_quantization == "w8a8",
                 fp32_logits=config.fp32_logits,
                 fuse_qk_rope=config.fuse_qk_rope, fuse_kv_write=config.fuse_kv_write,
                 fuse_mlp_activation=config.fuse_mlp_activation,
+                backend=config.backend,
             )
             load_model(self.model, config.model)
-            self.sampler = Sampler()
-            load_peak = torch.cuda.max_memory_allocated()
+            self.sampler = Sampler(compiled=config.backend == "cuda")
+            load_peak = self.accelerator.max_memory_allocated()
             # 先测预热时的显存峰值，再决定给 KV 池留多少显存。
             self.warmup_model()
-            warmup_peak = torch.cuda.max_memory_allocated()
-            self.warmup_workspace = torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()
+            warmup_peak = self.accelerator.max_memory_allocated()
+            self.warmup_workspace = warmup_peak - self.accelerator.memory_allocated()
             if draft_config is not None:
                 self.draft_runner = ModelRunner(draft_config, rank, [], initialize_process_group=False)
                 self.allocate_shared_kv_cache()
@@ -71,7 +75,7 @@ class ModelRunner:
             if initialize_process_group and not self.enforce_eager:
                 self.capture_cudagraph()
             draft_peak = self.draft_runner.startup_peak_bytes if self.draft_runner is not None else 0
-            self.startup_peak_bytes = max(load_peak, warmup_peak, draft_peak, torch.cuda.max_memory_allocated())
+            self.startup_peak_bytes = max(load_peak, warmup_peak, draft_peak, self.accelerator.max_memory_allocated())
         except BaseException:
             if initialize_process_group and self.world_size == 1:
                 dist.destroy_process_group()
@@ -98,7 +102,7 @@ class ModelRunner:
                 self.shm.unlink()
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
-        torch.cuda.synchronize()
+        self.accelerator.synchronize()
         dist.destroy_process_group()
 
     def loop(self):
@@ -133,8 +137,8 @@ class ModelRunner:
         return method(*args)
 
     def warmup_model(self):
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+        self.accelerator.empty_cache()
+        self.accelerator.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         seq_len = min(max_num_batched_tokens, max_model_len)
         num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
@@ -142,7 +146,8 @@ class ModelRunner:
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
         self.run(seqs, True)
-        torch.cuda.empty_cache()
+        self.accelerator.synchronize()
+        self.accelerator.empty_cache()
 
     def kv_block_shape(self):
         hf_config = self.config.hf_config
@@ -155,8 +160,8 @@ class ModelRunner:
         block_size, num_kv_heads, head_dim = self.kv_block_shape()
         hf_config = self.config.hf_config
         cache_format = self.config.kv_cache_dtype
-        cache_dtype = KV_STORAGE_DTYPES.get(cache_format, hf_config.dtype)
-        payload_bytes = storage_width(head_dim, cache_format) * cache_dtype.itemsize
+        cache_dtype, width = self.kv_storage(head_dim)
+        payload_bytes = width * cache_dtype.itemsize
         if cache_format != "auto":
             payload_bytes += torch.float32.itemsize
         block_bytes = 2 * hf_config.num_hidden_layers * block_size * num_kv_heads * payload_bytes
@@ -164,8 +169,16 @@ class ModelRunner:
             block_bytes += 2 * hf_config.num_hidden_layers * num_kv_heads * head_dim * cache_dtype.itemsize
         return block_bytes
 
+    def kv_storage(self, head_dim):
+        cache_format = self.config.kv_cache_dtype
+        if cache_format == "auto":
+            return self.config.hf_config.dtype, head_dim
+        from nanovllm.layers.quantized_kv import KV_STORAGE_DTYPES, storage_width
+
+        return KV_STORAGE_DTYPES[cache_format], storage_width(head_dim, cache_format)
+
     def kv_budget(self, workspace: int):
-        free, total = torch.cuda.mem_get_info()
+        free, total = self.accelerator.mem_get_info()
         return int(total * self.config.gpu_memory_utilization - (total - free) - workspace)
 
     def allocate_shared_kv_cache(self):
@@ -188,15 +201,15 @@ class ModelRunner:
         config.num_kvcache_blocks = num_blocks
         block_size, kv_heads, head_dim = self.kv_block_shape()
         cache_format = config.kv_cache_dtype
-        cache_dtype = KV_STORAGE_DTYPES.get(cache_format, hf_config.dtype)
+        cache_dtype, width = self.kv_storage(head_dim)
         shape = (2, hf_config.num_hidden_layers, num_blocks, block_size, kv_heads)
         self.kv_cache = torch.empty(
-            *shape, storage_width(head_dim, cache_format), dtype=cache_dtype, device="cuda",
+            *shape, width, dtype=cache_dtype, device=self.device,
         )
-        self.kv_scales = torch.empty(*shape, dtype=torch.float32, device="cuda") if cache_format != "auto" else None
+        self.kv_scales = torch.empty(*shape, dtype=torch.float32, device=self.device) if cache_format != "auto" else None
         if config.kv_sparse_mode == "quest":
             self.kv_bounds = torch.empty(2, hf_config.num_hidden_layers, num_blocks, kv_heads, head_dim,
-                                         dtype=cache_dtype, device="cuda")
+                                         dtype=cache_dtype, device=self.device)
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -217,7 +230,7 @@ class ModelRunner:
         tables = selected_tables if selected_tables is not None else [seq.block_table for seq in seqs]
         max_len = max(map(len, tables))
         block_tables = [table + [-1] * (max_len - len(table)) for table in tables]
-        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        block_tables = self.runtime.tensor(block_tables, torch.int32)
         return block_tables
 
     def cache_slots(self, seq: Sequence, start: int, end: int) -> list[int]:
@@ -270,16 +283,16 @@ class ModelRunner:
                     slot for seq in seqs
                     for slot in self.cache_slots(seq, 0, seq.num_cached_tokens + seq.num_scheduled_tokens)
                 ]
-                cache_read_slots = torch.tensor(read_slots, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+                cache_read_slots = self.runtime.tensor(read_slots, torch.int64)
         if self.config.kv_sparse_mode == "quest":
             completed = [slot for slot in slot_mapping if slot % self.block_size == self.block_size - 1]
             if completed:
-                completed_page_slots = torch.tensor(completed, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+                completed_page_slots = self.runtime.tensor(completed, torch.int32)
+        input_ids = self.runtime.tensor(input_ids, torch.int64)
+        positions = self.runtime.tensor(positions, torch.int64)
+        cu_seqlens_q = self.runtime.tensor(cu_seqlens_q, torch.int32)
+        cu_seqlens_k = self.runtime.tensor(cu_seqlens_k, torch.int32)
+        slot_mapping = self.runtime.tensor(slot_mapping, torch.int32)
         # 把这一步的索引交给 Context，所有 attention 层都会读取同一份索引。
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping,
                     block_tables=block_tables, cache_read_slots=cache_read_slots,
@@ -293,6 +306,9 @@ class ModelRunner:
         slot_mapping = []
         context_lens = []
         tables = [] if self.config.kv_sparse_mode == "window" else None
+        if tables is not None:
+            from nanovllm.layers.sparse_kv import window_table
+
         for seq in seqs:
             start = len(seq) - query_len
             input_ids.extend([seq.last_token] if query_len == 1 else seq[start:])
@@ -307,10 +323,10 @@ class ModelRunner:
             for position in range(start, len(seq)):
                 logical_block, offset = divmod(position, self.block_size)
                 slot_mapping.append(seq.block_table[logical_block] * self.block_size + offset)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        input_ids = self.runtime.tensor(input_ids, torch.int64)
+        positions = self.runtime.tensor(positions, torch.int64)
+        slot_mapping = self.runtime.tensor(slot_mapping, torch.int32)
+        context_lens = self.runtime.tensor(context_lens, torch.int32)
         block_tables = self.prepare_block_tables(seqs, tables)
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables,
                     decode_query_len=query_len)
@@ -318,8 +334,7 @@ class ModelRunner:
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
-        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
-        return temperatures
+        return self.runtime.tensor(temperatures, torch.float32)
 
     @torch.inference_mode()
     def run_prefill_logits(self, seqs: list[Sequence], *, all_positions: bool = False):
@@ -344,15 +359,15 @@ class ModelRunner:
         prefix_blocks = (prefix_length + self.block_size - 1) // self.block_size
         prefix_slots = None
         if self.config.kv_cache_dtype != "auto":
-            prefix_slots = torch.tensor(self.cache_slots(seq, 0, prefix_length), device="cuda", dtype=torch.int64)
+            prefix_slots = self.runtime.tensor(self.cache_slots(seq, 0, prefix_length), torch.int64)
         tree_context = TreeContext(
-            torch.tensor(seq.block_table[:prefix_blocks], device="cuda", dtype=torch.int64),
+            self.runtime.tensor(seq.block_table[:prefix_blocks], torch.int64),
             prefix_length,
-            tree.attention_mask(prefix_length).to("cuda"),
+            tree.attention_mask(prefix_length).to(self.device),
             prefix_slots,
         )
-        ids = torch.tensor(tree.token_ids, device="cuda", dtype=torch.int64)
-        positions = torch.tensor([prefix_length + depth for depth in tree.depths], device="cuda", dtype=torch.int64)
+        ids = self.runtime.tensor(tree.token_ids, torch.int64)
+        positions = self.runtime.tensor([prefix_length + depth for depth in tree.depths], torch.int64)
         set_context(False, tree=tree_context)
         try:
             hidden = self.model(ids, positions)
@@ -362,9 +377,9 @@ class ModelRunner:
 
     @torch.inference_mode()
     def store_tree_cache(self, seq: Sequence, tree: TreeContext, nodes: list[int]):
-        indices = torch.tensor(nodes, device="cuda", dtype=torch.int64)
+        indices = self.runtime.tensor(nodes, torch.int64)
         slots = self.cache_slots(seq, seq.num_cached_tokens, seq.num_cached_tokens + len(nodes))
-        mapping = torch.tensor(slots, device="cuda", dtype=torch.int32)
+        mapping = self.runtime.tensor(slots, torch.int32)
         for k, v, write_cache in tree.updates:
             write_cache(k.index_select(0, indices), v.index_select(0, indices), mapping)
 

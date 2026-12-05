@@ -9,6 +9,7 @@ from transformers import AutoConfig
 @dataclass(slots=True)
 class Config:
     model: str
+    backend: str = "cuda"
     # prefill 每一步的 token 预算，以及一次最多选入多少条请求。
     max_num_batched_tokens: int = 16384
     max_num_seqs: int = 512
@@ -46,6 +47,14 @@ class Config:
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
+        if self.backend not in ("cuda", "ascend"):
+            raise ValueError("backend must be cuda or ascend")
+        if self.backend == "ascend":
+            self.enforce_eager = True
+            if self.tensor_parallel_size != 1 or self.kv_cache_dtype != "auto" or self.kv_sparse_mode != "none":
+                raise ValueError("The Ascend reference path requires one device and an uncompressed, dense KV cache")
+            if self.fuse_qk_rope or self.fuse_kv_write or self.fuse_mlp_activation or self.fp32_logits:
+                raise ValueError("The selected CUDA kernels are unavailable on the Ascend reference path")
         if self.kv_cache_dtype not in ("auto", "int8", "fp8", "int4"):
             raise ValueError("kv_cache_dtype must be auto, int8, fp8 or int4")
         if self.kv_sparse_mode not in ("none", "window", "quest") or self.kv_sparse_pages < 2:
@@ -76,6 +85,10 @@ class Config:
         if not (self.ttft_slo_ms > 0 and self.tpot_slo_ms > 0):
             raise ValueError("TTFT and TPOT budgets must be positive")
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if self.backend == "ascend" and (
+            self.weight_quantization != "auto" or getattr(self.hf_config, "quantization_config", None)
+        ):
+            raise ValueError("The Ascend reference path requires a dense checkpoint")
         if self.weight_quantization not in ("auto", "w8a8"):
             raise ValueError("weight_quantization must be auto or w8a8")
         if self.weight_quantization == "w8a8" and (

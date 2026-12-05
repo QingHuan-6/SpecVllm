@@ -9,13 +9,14 @@ class RMSNorm(nn.Module):
         self,
         hidden_size: int,
         eps: float = 1e-6,
+        compiled: bool = True,
     ) -> None:
         super().__init__()
         self.eps = eps
+        self.compiled = compiled
         self.weight = nn.Parameter(torch.ones(hidden_size))
 
-    @torch.compile
-    def rms_forward(
+    def rms_reference(
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
@@ -23,24 +24,23 @@ class RMSNorm(nn.Module):
         x = x.float()
         # 用 float32 算平方的均值和倒数平方根，降低低精度计算误差。
         var = x.pow(2).mean(dim=-1, keepdim=True)
-        x.mul_(torch.rsqrt(var + self.eps))
-        x = x.to(orig_dtype).mul_(self.weight)
-        return x
+        return (x * torch.rsqrt(var + self.eps)).to(orig_dtype) * self.weight
 
-    @torch.compile
-    def add_rms_forward(
+    def add_rms_reference(
         self,
         x: torch.Tensor,
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         orig_dtype = x.dtype
         # 有残差时，先把上一条残差分支加回来，再归一化。未归一化的和保留给后面的残差连接。
-        x = x.float().add_(residual.float())
+        x = x.float() + residual.float()
         residual = x.to(orig_dtype)
         var = x.pow(2).mean(dim=-1, keepdim=True)
-        x.mul_(torch.rsqrt(var + self.eps))
-        x = x.to(orig_dtype).mul_(self.weight)
-        return x, residual
+        normalized = (x * torch.rsqrt(var + self.eps)).to(orig_dtype) * self.weight
+        return normalized, residual
+
+    rms_forward = torch.compile(rms_reference)
+    add_rms_forward = torch.compile(add_rms_reference)
 
     def forward(
         self,
@@ -48,6 +48,8 @@ class RMSNorm(nn.Module):
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
-            return self.rms_forward(x)
+            operation = self.rms_forward if self.compiled else self.rms_reference
+            return operation(x)
         else:
-            return self.add_rms_forward(x, residual)
+            operation = self.add_rms_forward if self.compiled else self.add_rms_reference
+            return operation(x, residual)

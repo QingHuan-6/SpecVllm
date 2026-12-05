@@ -4,8 +4,6 @@ import torch.distributed as dist
 from transformers import Qwen3Config
 
 from nanovllm.layers.activation import SiluAndMul
-from nanovllm.layers.attention import Attention
-from nanovllm.layers.fused import qk_norm_rope, silu_and_mul
 from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from nanovllm.layers.quantized_linear import AWQConfig
@@ -32,6 +30,7 @@ class Qwen3Attention(nn.Module):
         w8a8: bool = False,
         fuse_qk_rope: bool = False,
         fuse_kv_write: bool = False,
+        backend: str = "cuda",
     ) -> None:
         super().__init__()
         tp_size = dist.get_world_size()
@@ -73,7 +72,13 @@ class Qwen3Attention(nn.Module):
             max_position=max_position,
             base=rope_theta,
             yarn=YarnScaling.from_config(rope_scaling, max_position),
+            compiled=backend == "cuda",
         )
+        if backend == "cuda":
+            from nanovllm.layers.attention import Attention
+        else:
+            from nanovllm.layers.reference_attention import ReferenceAttention as Attention
+
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -81,8 +86,8 @@ class Qwen3Attention(nn.Module):
             self.num_kv_heads,
         )
         if not self.qkv_bias:
-            self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
-            self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+            self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps, compiled=backend == "cuda")
+            self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps, compiled=backend == "cuda")
 
     def forward(
         self,
@@ -98,6 +103,8 @@ class Qwen3Attention(nn.Module):
         cache = None
         # Q/K 的相对匹配受位置影响。attention 层同时处理缓存写入和历史读取。
         if self.fuse_qk_rope:
+            from nanovllm.layers.fused import qk_norm_rope
+
             context = get_context()
             if self.fuse_kv_write and context.tree is None and self.attn.k_cache.numel():
                 cache = (self.attn.k_cache, self.attn.v_cache, context.slot_mapping)
@@ -124,6 +131,7 @@ class Qwen3MLP(nn.Module):
         awq: AWQConfig | None = None,
         w8a8: bool = False,
         fuse_activation: bool = False,
+        compiled: bool = True,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -141,7 +149,12 @@ class Qwen3MLP(nn.Module):
             w8a8=w8a8,
         )
         assert hidden_act == "silu"
-        self.act_fn = silu_and_mul if fuse_activation else SiluAndMul()
+        if fuse_activation:
+            from nanovllm.layers.fused import silu_and_mul
+
+            self.act_fn = silu_and_mul
+        else:
+            self.act_fn = SiluAndMul(compiled=compiled)
 
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
@@ -158,6 +171,7 @@ class Qwen3DecoderLayer(nn.Module):
         config: Qwen3Config,
         *, w8a8: bool = False, fuse_qk_rope: bool = False, fuse_kv_write: bool = False,
         fuse_mlp_activation: bool = False,
+        backend: str = "cuda",
     ) -> None:
         super().__init__()
         awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None))
@@ -175,6 +189,7 @@ class Qwen3DecoderLayer(nn.Module):
             w8a8=w8a8,
             fuse_qk_rope=fuse_qk_rope,
             fuse_kv_write=fuse_kv_write,
+            backend=backend,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
@@ -183,9 +198,10 @@ class Qwen3DecoderLayer(nn.Module):
             awq=awq,
             w8a8=w8a8,
             fuse_activation=fuse_mlp_activation,
+            compiled=backend == "cuda",
         )
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, compiled=backend == "cuda")
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, compiled=backend == "cuda")
 
     def forward(
         self,
@@ -214,7 +230,8 @@ class Qwen3Model(nn.Module):
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList([Qwen3DecoderLayer(config, **layer_options) for _ in range(config.num_hidden_layers)])
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps,
+                            compiled=layer_options.get("backend", "cuda") == "cuda")
 
     def forward(
         self,

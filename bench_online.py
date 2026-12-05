@@ -46,7 +46,7 @@ def percentile(values: list[float], quantile: float):
 
 
 def replay(engine: LLM, requests: list[Request], params: SamplingParams):
-    torch.cuda.synchronize()
+    engine.model_runner.accelerator.synchronize()
     started = perf_counter()
     next_request = 0
     live = []
@@ -103,6 +103,7 @@ def report(requests: list[Request], elapsed: float, ttft_slo: float, tpot_slo: f
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--backend", choices=("cuda", "ascend"), default="cuda")
     parser.add_argument("--draft-model", type=Path)
     parser.add_argument("--speculative-tokens", type=int, default=0)
     parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
@@ -122,6 +123,7 @@ def main():
 
     engine = LLM(
         str(args.model.expanduser()),
+        backend=args.backend,
         draft_model=str(args.draft_model.expanduser()) if args.draft_model else None,
         num_speculative_tokens=args.speculative_tokens, adaptive_speculation=args.adaptive_speculation,
         speculation_method=args.speculation_method,
@@ -140,7 +142,7 @@ def main():
         recomputed = engine.scheduler.recomputed_tokens
         elapsed = replay(engine, trace, params)
         print(json.dumps({
-            "scheduling_policy": args.policy, "request_rate": rate, "seed": args.seed,
+            "scheduling_policy": args.policy, "request_rate": rate, "seed": args.seed, "backend": args.backend,
             "ttft_slo_ms": args.ttft_ms, "tpot_slo_ms": args.tpot_ms,
             "preemptions": engine.scheduler.preemptions - preempted,
             "recomputed_tokens": engine.scheduler.recomputed_tokens - recomputed,

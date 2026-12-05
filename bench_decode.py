@@ -14,8 +14,9 @@ from nanovllm import LLM, SamplingParams
 
 def run_batch(engine, prompts, params, *, include_tokens: bool = False):
     """同一时刻提交所有请求，记录每条请求的首末输出时间。"""
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
+    accelerator = engine.model_runner.accelerator
+    accelerator.synchronize()
+    accelerator.reset_peak_memory_stats()
     decoder = engine.speculative_decoder
     previous_stats = asdict(decoder.stats) if decoder is not None else None
     started = perf_counter()
@@ -57,8 +58,8 @@ def run_batch(engine, prompts, params, *, include_tokens: bool = False):
         "requests": requests,
         "elapsed_seconds": elapsed,
         "output_tokens_per_second": output_tokens / elapsed,
-        "peak_allocated_mib": torch.cuda.max_memory_allocated() / 1024**2,
-        "peak_reserved_mib": torch.cuda.max_memory_reserved() / 1024**2,
+        "peak_allocated_mib": accelerator.max_memory_allocated() / 1024**2,
+        "peak_reserved_mib": accelerator.max_memory_reserved() / 1024**2,
     }
     if previous_stats is not None:
         speculation = {
@@ -77,6 +78,7 @@ def run_batch(engine, prompts, params, *, include_tokens: bool = False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
+    parser.add_argument("--backend", choices=("cuda", "ascend"), default="cuda")
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
     parser.add_argument("--fp32-logits", action="store_true")
@@ -122,9 +124,9 @@ def main():
 
     # 原版 CUDA Graph 以 16 为步长捕获大批次，预留能容纳最大测试 batch 的图。
     max_batch = (max(args.batch_sizes) + 15) // 16 * 16
-    torch.cuda.reset_peak_memory_stats()
     engine = LLM(
         str(model),
+        backend=args.backend,
         model_dtype=args.model_dtype,
         weight_quantization=args.weight_quantization,
         fp32_logits=args.fp32_logits,
@@ -147,6 +149,7 @@ def main():
     )
     startup_peak_mib = engine.model_runner.startup_peak_bytes / 2**20
     config = engine.model_runner.config
+    accelerator = engine.model_runner.accelerator
     runners = [engine.model_runner]
     if engine.model_runner.draft_runner is not None:
         runners.append(engine.model_runner.draft_runner)
@@ -159,10 +162,12 @@ def main():
     vocab_limit = min(10000, config.hf_config.vocab_size)
     metadata = {
         "model": str(model),
-        "gpu": torch.cuda.get_device_name(),
+        "backend": config.backend,
+        "accelerator": accelerator.get_device_name(),
+        "gpu": accelerator.get_device_name() if config.backend == "cuda" else None,
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "mode": "eager" if args.eager else "cuda_graph",
+        "mode": "eager" if config.enforce_eager else "cuda_graph",
         "weight_dtype": str(config.hf_config.dtype),
         "fp32_logits": config.fp32_logits,
         "weight_quantization": ("w8a8" if args.weight_quantization == "w8a8" else

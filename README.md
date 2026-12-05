@@ -22,6 +22,11 @@ A lightweight vLLM implementation built from scratch.
 pip install git+https://github.com/GeeeekExplorer/nano-vllm.git
 ```
 
+For this fork on NVIDIA, install from the checkout with `pip install -e '.[cuda]'`.
+For the Ascend reference backend, install a compatible CANN, PyTorch, and
+TorchNPU stack, then run `pip install -e .` in that environment. See
+[Ascend reference and smoke tests](docs/ascend.md) for the device checks and commands.
+
 ## Model Download
 
 To download the model weights manually, use the following command:

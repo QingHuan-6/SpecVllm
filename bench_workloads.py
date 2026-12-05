@@ -32,6 +32,7 @@ def load_workloads(engine, source: Path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--backend", choices=("cuda", "ascend"), default="cuda")
     parser.add_argument("--draft-model", type=Path)
     parser.add_argument("--speculative-tokens", type=int, default=0)
     parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
@@ -53,7 +54,7 @@ def main():
     max_batch = (args.batch_size + 15) // 16 * 16
     draft = str(args.draft_model.expanduser()) if args.draft_model else None
     engine = LLM(
-        str(args.model.expanduser()), draft_model=draft, num_speculative_tokens=args.speculative_tokens,
+        str(args.model.expanduser()), backend=args.backend, draft_model=draft, num_speculative_tokens=args.speculative_tokens,
         adaptive_speculation=args.adaptive_speculation, speculation_method=args.speculation_method,
         enforce_eager=args.eager, max_model_len=2048, max_num_seqs=max_batch,
         max_num_batched_tokens=1024, gpu_memory_utilization=0.72, kv_cache_dtype=args.kv_cache_dtype,
@@ -100,7 +101,8 @@ def main():
                     "speculation_method": args.speculation_method,
                     "adaptive_speculation": args.adaptive_speculation,
                     "constrained_json": args.constrained_json and kind == "json",
-                    "mode": "eager" if args.eager else "cuda_graph",
+                    "backend": args.backend,
+                    "mode": "eager" if engine.model_runner.enforce_eager else "cuda_graph",
                     "kv_cache_dtype": args.kv_cache_dtype,
                 } | result, ensure_ascii=False), flush=True)
 

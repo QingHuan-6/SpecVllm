@@ -4,7 +4,6 @@ import torch.nn.functional as F
 import torch.distributed as dist
 
 from nanovllm.layers.quantized_linear import AWQConfig, AWQWeights
-from nanovllm.layers.int8_linear import dynamic_int8_linear, quantize_weights
 
 
 def divide(numerator, denominator):
@@ -50,12 +49,16 @@ class LinearBase(nn.Module):
 
     def project(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         if self.w8a8:
+            from nanovllm.layers.int8_linear import dynamic_int8_linear
+
             return dynamic_int8_linear(x, self.weight, self.weight_scale, bias)
         if self.awq is None:
             return F.linear(x, self.weight, bias)
         return self.awq_weights.project(self, x, bias)
 
     def load_int8_weight(self, param, loaded_weight, *partition):
+        from nanovllm.layers.int8_linear import quantize_weights
+
         weight, scale = quantize_weights(loaded_weight, param.device)
         self.weight_loader(param, weight, *partition)
         self.weight_loader(self.weight_scale, scale, *partition)

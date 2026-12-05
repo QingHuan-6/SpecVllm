@@ -26,7 +26,7 @@ class LLMEngine:
         draft_config = None
         if config.num_speculative_tokens and config.speculation_method == "draft_model":
             draft_config = Config(
-                config.draft_model, max_num_batched_tokens=config.max_num_batched_tokens,
+                config.draft_model, backend=config.backend, max_num_batched_tokens=config.max_num_batched_tokens,
                 max_num_seqs=config.max_num_seqs, max_model_len=config.max_model_len,
                 enforce_eager=config.enforce_eager, kvcache_block_size=config.kvcache_block_size,
                 yarn_factor=config.yarn_factor, yarn_original_positions=config.yarn_original_positions,

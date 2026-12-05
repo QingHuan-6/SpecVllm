@@ -16,11 +16,13 @@ TTFT 从请求到达到第一个输出计算。TPOT 是首末输出的时间差�
 
 `bench_profile.py` 额外实测显存复制和 BF16 GEMM 的参考速度。模型估算为 `线性 FLOPs≈2 × batch × 矩阵权重数`，`注意力 FLOPs≈4 × batch × 层数 × 查询头数 × head_dim × 历史长度`。KV 的最低有效读取量为 `2 × 层数 × KV 头数 × head_dim × 历史长度 × 元素字节数`。实验环境得到的是活动轨迹、模型字节量和经验上限，物理 DRAM 计数和硬件 roofline 仍待具备 Nsight Compute 计数器的环境。[NVIDIA Roofline 指南](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)
 
+在 2K 观测点，Graph 同一轮测得 D2D copy 参考速度 599.79 GB/s，BF16 GEMM 参考速度 65.16 TFLOP/s。估算每步读取 3,441 MB 矩阵与 235 MB KV，计算量约 3.91 GFLOP。将模型流量与经验速度组合，得到内存项 6.13 ms、计算项 0.060 ms。经验带宽与权重流量模型给出延迟量级，profile 中按名称归类的 linear 时长进一步支持权重访问在短批 decode 中占主导的判断。
+
 ## 投机解码与分布检验
 
 固定草稿时，0.6B 逐 token 提案，1.7B 一次前向验证多个位置。随机采样的接受概率为 `min(1,p/q)`。首次拒绝时对目标与草稿概率的正残差采样。接受完全部候选时，目标额外采样一个 token。自适应策略按请求批次和上下文区间估计投机轮次的单位 token 成本，接受率较低时选择 k=0，并通过周期试探恢复。分页管理器只注册已提交的前缀，拒绝的候选页可回收。n-gram 从已提交历史查候选。多分支树按显式祖先掩码验证，进入下一轮的 KV 只来自选中的分支。[投机采样](https://proceedings.mlr.press/v202/leviathan23a.html) · [SpecInfer](https://arxiv.org/abs/2305.09781)
 
-XGrammar 让普通生成和投机路径使用同一 Schema。约束前向只修改分支状态。早期正式 CUDA 试验中，自回归、0.6B 草稿和 n-gram 各 8/8 个 JSON 输出通过相应 Schema 验证。
+XGrammar 让普通生成和投机路径使用同一 Schema。约束前向只修改分支状态。正式 1.7B 工作负载中，自回归、四种固定长度、自适应、n-gram 和树式验证各有 12/12 个输出通过独立 JSON Schema 检验，共 96 个。
 
 分布检验采用对话、代码和 JSON 的固定样例，用目标模型生成的 token 作为已知后续，再对相同历史比较逐步 decode 与 qlen 2、3、5、9 的验证 logits。两路径先用相同 prefill 和逐 token 运行重建已验证历史。温度固定 0.6。下表每组含 828 个位置。
 
@@ -46,6 +48,8 @@ FP32 方案在本次样本内每个位置的 KL 都小于 0.01。实验比较的
 | 多分支 n-gram 树 | 11.58 | 12.85 | 14.84 |
 
 在这批输入上，代码补全的最高加速约 1.10×，JSON 约 1.03×，对话约 1.03×。固定 k=8 的 JSON 平均每轮验证提交 7.63 token，但草稿与验证开销抵消了大部分收益。部分双模型运行触发了 TorchDynamo 的形状重编译上限，引入另一个需要控制的实验变量。后续使用相同输入测试草稿 W8A8、融合和编译形状上限，分开记录各个配置。
+
+用相同负载把目标换为稠密 Qwen3-4B，继续使用 0.6B 草稿。固定 k=4 时，对话、代码及 JSON 的 TPOT 中位数为 18.55、16.76 和 17.29 ms/token，各自的自回归对照为 22.49、22.74 和 22.93 ms/token。自适应 JSON 降到 16.11 ms/token，约 **1.42×**。代码最高约 **1.36×**，对话最高约 **1.21×**。4B 自适应 JSON 达到了这组结构化样本的 1.4× 指标。
 
 ## KV 页压缩与稀疏
 
@@ -81,6 +85,8 @@ W4A16 加载 AWQ GEMM 格式，用 vLLM 的 Triton 内核在小批 decode 内解
 
 W4A16 的同载峰值降低 **56.7%**，叠加 INT8 KV 时降低 **62.9%**。MMLU 从 76.32% 到 73.90%，变化是 **−2.41 个百分点**，相对损失 **3.16%**。固定种子每主题八题，估计的配对 95% 区间为 −5.35 到 +0.53 个百分点。当前点估计超过任务书的精度损失限额。本地和官方 AWQ 权重文件的 SHA-256 均为 `a7043493ebd993f5fea18794ad7b5b3e064a52023f392a7fcce7ce0984c341f0`，两次结果是同一份权重的复跑。[MMLU 原项目](https://github.com/hendrycks/test) · [固定测试集 revision](https://huggingface.co/datasets/cais/mmlu/tree/c30699e8356da336a370243923dbaf21066bb9fe/all)
 
+混合精度实验尝试恢复四层到 FP16。初版只恢复投影，两个层组合在独立 validation 上均明显下降。读取检查点发现 AWQ 把激活缩放折进归一化参数，第 35 层 post-attention RMSNorm 的权重相对差异中位数约 117%。复测从同一稠密快照恢复选中层的完整参数，在 validation 上选层，再用 test 评估。
+
 Qwen3-1.7B 的 Q/K RMSNorm + RoPE 合并为一条 Triton 路径，可同时写入 K/V 页。MLP 手写 SiLU 乘法内核与原版 TorchInductor 对照。2K 的单请求实验，Q/K 融合 TPOT 8.06 ms，对照 9.00 ms。4 并发时相同开关的 TPOT 是 13.92 ms，对照 13.27 ms。性能受 batch 和缓存布局影响，保持为可独立开启的实验配置。完整融合的 2K trace 中，累计设备 kernel 记录为 4,800 条，对照为 6,592 条，包含采样和内存操作。
 
 Qwen3-4B AWQ + 静态 YaRN 在本机通过三轮 40,192 输入 + 768 输出的容量实验。运行峰值 8,523 MiB，TPOT 中位数 24.54 ms/token。YaRN 旋转系数与 Transformers 对照至位置 40,959。在 40,944 输入 token 的编号检索中，16 个输出 token 时只找到 1/10 个完整编号。用同样输入和 32 个输出 token 上限复测，本地与官方路径各找到 10/10 个完整编号，回答恰好只有编号的各为 1/10。[Qwen3-4B 长上下文说明](https://huggingface.co/Qwen/Qwen3-4B#processing-long-texts)
@@ -96,8 +102,9 @@ Qwen3-4B AWQ + 静态 YaRN 在本机通过三轮 40,192 输入 + 768 输出的�
 | 双 SLO | 0.09 | 82.10 | 158.01 |
 | 自适应投机 | 1.59 | 41.70 | 339.83 |
 | 双 SLO + 自适应 | 0.19 | 44.65 | 279.93 |
+| 混合批 | 0.59 | 27.74 | 46.04 |
 
-双 SLO 缩短了长输出间隔，在该负载下仍未达到有效吞吐 2×，原始双 SLO 的 P99 TPOT 比基线高约 10.2%。预留余量内优先提早接新请求的变体在 25 请求/秒达标速率掉到 0。后续混合批试验使用相同阈值、种子与负载。 [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [DistServe](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin)
+双 SLO 缩短了长输出间隔，在该负载下仍未达到有效吞吐 2×，原始双 SLO 的 P99 TPOT 比基线高约 10.2%。预留余量内优先提早接新请求的变体在 25 请求/秒达标速率为 0。混合批把计算不同阶段的请求放进一次 varlen 前向，降低了 P99 TPOT 和输出间隔。它的 P99 TTFT 为 7.84 秒，到达率饱和后仍主要受首 token 排队限制。[Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [DistServe](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin)
 
 ## 复现入口
 

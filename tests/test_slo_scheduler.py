@@ -50,6 +50,24 @@ class SLOPolicyTest(unittest.TestCase):
 
 
 class SchedulerPriorityTest(unittest.TestCase):
+    def test_short_prefill_policy_periodically_serves_oldest_request(self):
+        config = SimpleNamespace(
+            max_num_seqs=1, max_num_batched_tokens=32, eos=-1, kvcache_block_size=4,
+            num_kvcache_blocks=32, scheduling_policy="mixed_short", ttft_slo_ms=500, tpot_slo_ms=50,
+        )
+        with patch.object(Sequence, "block_size", 4):
+            for turn, choose_short in ((0, True), (7, False)):
+                scheduler = Scheduler(config)
+                old = Sequence([1] * 20)
+                short = Sequence([2] * 3)
+                short.arrival_time = 0.3
+                scheduler.mixed_prefill_turns = turn
+                scheduler.waiting.extend((old, short))
+                with patch("nanovllm.engine.scheduler.perf_counter", return_value=0.4):
+                    sequences, prefill = scheduler.schedule()
+                self.assertTrue(prefill)
+                self.assertEqual(sequences, [short] if choose_short else [old])
+
     def check_next_stage(self, policy, expected_prefill):
         config = SimpleNamespace(
             max_num_seqs=4, max_num_batched_tokens=16, eos=-1, kvcache_block_size=4,

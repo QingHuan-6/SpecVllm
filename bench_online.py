@@ -109,7 +109,7 @@ def main():
     parser.add_argument("--speculative-tokens", type=int, default=0)
     parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
     parser.add_argument("--adaptive-speculation", action="store_true")
-    parser.add_argument("--policy", choices=("prefill", "decode", "slo", "slo_admit", "mixed"), required=True)
+    parser.add_argument("--policy", choices=("prefill", "decode", "slo", "slo_admit", "mixed", "mixed_short"), required=True)
     parser.add_argument("--ttft-ms", type=float, default=500)
     parser.add_argument("--tpot-ms", type=float, default=50)
     parser.add_argument("--request-rate", type=float, nargs="+", required=True)

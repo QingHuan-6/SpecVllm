@@ -84,6 +84,8 @@ def main():
     parser.add_argument("--ascend-fused-ops", action="store_true")
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
+    parser.add_argument("--awq-dense-model", type=Path)
+    parser.add_argument("--awq-dense-layers", nargs="+", type=int, default=[])
     parser.add_argument("--fp32-logits", action="store_true")
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4, 16])
     parser.add_argument("--context-lengths", nargs="+", type=int, default=[512, 2048, 8192],
@@ -92,6 +94,7 @@ def main():
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--draft-model", type=Path, help="投机解码使用的本地草稿模型目录")
+    parser.add_argument("--draft-weight-quantization", choices=("auto", "w8a8"), default="auto")
     parser.add_argument("--speculative-tokens", type=int, default=0)
     parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
     parser.add_argument("--adaptive-speculation", action="store_true")
@@ -135,6 +138,8 @@ def main():
         ascend_fused_ops=args.ascend_fused_ops,
         model_dtype=args.model_dtype,
         weight_quantization=args.weight_quantization,
+        awq_dense_model=str(args.awq_dense_model.expanduser()) if args.awq_dense_model else None,
+        awq_dense_layers=tuple(args.awq_dense_layers),
         fp32_logits=args.fp32_logits,
         enforce_eager=args.eager,
         max_model_len=max(args.context_lengths),
@@ -149,6 +154,7 @@ def main():
         max_kv_cache_blocks=args.max_kv_cache_blocks,
         yarn_factor=args.yarn_factor,
         draft_model=str(draft) if draft is not None else None,
+        draft_weight_quantization=args.draft_weight_quantization,
         num_speculative_tokens=args.speculative_tokens,
         speculation_method=args.speculation_method,
         adaptive_speculation=args.adaptive_speculation,
@@ -181,6 +187,7 @@ def main():
         "fp32_logits": config.fp32_logits,
         "weight_quantization": ("w8a8" if args.weight_quantization == "w8a8" else
                                 (getattr(config.hf_config, "quantization_config", None) or {}).get("quant_method")),
+        "awq_dense_layers": config.awq_dense_layers,
         "weight_mib": sum(weight_storages.values()) / 2**20,
         "startup_peak_mib": startup_peak_mib,
         "gpu_memory_utilization": args.gpu_memory_utilization,
@@ -198,6 +205,7 @@ def main():
         "seed": args.seed,
         "temperature": args.temperature,
         "draft_model": str(draft) if args.speculative_tokens else None,
+        "draft_weight_quantization": args.draft_weight_quantization,
         "speculative_tokens": args.speculative_tokens,
         "speculation_method": args.speculation_method,
         "adaptive_speculation": args.adaptive_speculation,

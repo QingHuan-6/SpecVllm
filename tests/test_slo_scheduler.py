@@ -9,6 +9,17 @@ from nanovllm.engine.slo_policy import SLOPolicy
 
 
 class SLOPolicyTest(unittest.TestCase):
+    def test_admits_short_prefill_before_idle_decode_slack_expires(self):
+        policy = SLOPolicy(ttft_ms=500, tpot_ms=50, block_size=4, prefer_admission=True)
+        request = Sequence([1] * 12)
+        request.arrival_time = 0.505
+        active = Sequence([2, 3])
+        active.last_output_time = 0.5
+        policy.observe(True, 1, 10, 0.010)
+        policy.observe(False, 1, 1, 0.008)
+        prefer_prefill, _ = policy.choose(deque([request]), deque([active]), 64, 0.510)
+        self.assertTrue(prefer_prefill)
+
     def test_decode_deadline_caps_the_next_prefill_chunk(self):
         policy = SLOPolicy(ttft_ms=500, tpot_ms=50, block_size=4)
         waiting = Sequence([1] * 30)
@@ -57,13 +68,21 @@ class SchedulerPriorityTest(unittest.TestCase):
             scheduler.add(second)
             scheduled, prefill = scheduler.schedule()
             self.assertEqual(prefill, expected_prefill)
-            self.assertEqual(scheduled, [second] if expected_prefill else [first])
+            expected = [first, second] if policy == "mixed" else [second] if expected_prefill else [first]
+            self.assertEqual(scheduled, expected)
+            if policy == "mixed":
+                scheduler.postprocess(scheduled, [6, 7], prefill)
+                self.assertEqual(first.completion_token_ids, [3, 6])
+                self.assertEqual(second.completion_token_ids, [7])
 
     def test_prefill_priority(self):
         self.check_next_stage("prefill", True)
 
     def test_decode_priority(self):
         self.check_next_stage("decode", False)
+
+    def test_mixed_batch_commits_both_phases(self):
+        self.check_next_stage("mixed", True)
 
 
 if __name__ == "__main__":

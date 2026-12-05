@@ -33,7 +33,10 @@ class LLMEngine:
                 enforce_eager=config.enforce_eager, kvcache_block_size=config.kvcache_block_size,
                 yarn_factor=config.yarn_factor, yarn_original_positions=config.yarn_original_positions,
                 fp32_logits=config.fp32_logits,
-                model_dtype=config.model_dtype,
+                model_dtype=config.model_dtype if config.backend == "ascend" else "auto",
+                weight_quantization=config.draft_weight_quantization,
+                fuse_qk_rope=config.fuse_qk_rope, fuse_kv_write=config.fuse_kv_write,
+                fuse_mlp_activation=config.fuse_mlp_activation,
             )
             draft_tokenizer = AutoTokenizer.from_pretrained(draft_config.model, use_fast=True)
             if (draft_config.hf_config.vocab_size != config.hf_config.vocab_size

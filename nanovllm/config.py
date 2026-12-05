@@ -20,6 +20,8 @@ class Config:
     max_model_len: int = 4096
     model_dtype: str = "auto"
     weight_quantization: str = "auto"
+    awq_dense_model: str | None = None
+    awq_dense_layers: tuple[int, ...] = ()
     fp32_logits: bool = False
     yarn_factor: float | None = None
     yarn_original_positions: int = 32768
@@ -40,6 +42,7 @@ class Config:
     fuse_mlp_activation: bool = False
     num_kvcache_blocks: int = -1
     draft_model: str | None = None
+    draft_weight_quantization: str = "auto"
     num_speculative_tokens: int = 0
     speculation_method: str = "draft_model"
     adaptive_speculation: bool = False
@@ -91,15 +94,36 @@ class Config:
             raise ValueError("Speculative decoding requires tensor_parallel_size=1")
         if self.num_speculative_tokens and self.speculation_method == "draft_model" and not self.draft_model:
             raise ValueError("Neural speculation requires a draft_model")
-        if self.scheduling_policy not in ("prefill", "decode", "slo"):
-            raise ValueError("scheduling_policy must be prefill, decode or slo")
+        if self.draft_weight_quantization != "auto" and (
+            self.draft_weight_quantization != "w8a8" or not self.num_speculative_tokens
+            or self.speculation_method != "draft_model"
+        ):
+            raise ValueError("Draft W8A8 requires an active neural draft model")
+        if self.scheduling_policy not in ("prefill", "decode", "slo", "slo_admit", "mixed"):
+            raise ValueError("scheduling_policy must be prefill, decode, slo, slo_admit or mixed")
+        if self.scheduling_policy == "mixed" and (self.tensor_parallel_size != 1 or self.kv_sparse_mode != "none"):
+            raise ValueError("Mixed batches require one GPU and dense attention")
         if not (self.ttft_slo_ms > 0 and self.tpot_slo_ms > 0):
             raise ValueError("TTFT and TPOT budgets must be positive")
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        quantization = getattr(self.hf_config, "quantization_config", None) or {}
         if self.ascend_awq == "cann":
-            quantization = getattr(self.hf_config, "quantization_config", None) or {}
             if quantization.get("quant_method") != "awq" or quantization.get("group_size") not in (64, 128):
                 raise ValueError("CANN AWQ requires an AWQ checkpoint with group size 64 or 128")
+        if self.awq_dense_model is not None or self.awq_dense_layers:
+            if not self.awq_dense_model or not self.awq_dense_layers:
+                raise ValueError("AWQ layer retention requires both a dense model and selected layers")
+            if quantization.get("quant_method") != "awq":
+                raise ValueError("Layer retention requires an AWQ target checkpoint")
+            if any(not 0 <= layer < self.hf_config.num_hidden_layers for layer in self.awq_dense_layers):
+                raise ValueError("A retained layer falls outside the model")
+            dense = AutoConfig.from_pretrained(self.awq_dense_model)
+            shape_fields = ("model_type", "num_hidden_layers", "hidden_size", "intermediate_size", "head_dim",
+                            "num_attention_heads", "num_key_value_heads", "attention_bias", "vocab_size")
+            if getattr(dense, "quantization_config", None) or any(
+                getattr(dense, field, None) != getattr(self.hf_config, field, None) for field in shape_fields
+            ):
+                raise ValueError("The dense source must match the AWQ model architecture")
         if self.weight_quantization not in ("auto", "w8a8"):
             raise ValueError("weight_quantization must be auto or w8a8")
         if self.weight_quantization == "w8a8" and (

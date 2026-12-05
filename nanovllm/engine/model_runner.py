@@ -12,7 +12,7 @@ from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import TreeContext, set_context, get_context, reset_context
 from nanovllm.utils.device import open_device
-from nanovllm.utils.loader import load_model
+from nanovllm.utils.loader import load_mixed_awq, load_model
 
 
 # 把一批请求变成 GPU 能处理的张量，运行 Qwen3，并把采样到的 token 交回引擎。
@@ -60,8 +60,12 @@ class ModelRunner:
                 ascend_attention=config.ascend_attention,
                 ascend_awq=config.ascend_awq,
                 ascend_fused_ops=config.ascend_fused_ops,
+                awq_dense_layers=config.awq_dense_layers,
             )
-            load_model(self.model, config.model)
+            if config.awq_dense_layers:
+                load_mixed_awq(self.model, config.model, config.awq_dense_model, config.awq_dense_layers)
+            else:
+                load_model(self.model, config.model)
             if config.ascend_awq == "cann":
                 for layer in self.model.modules():
                     if hasattr(layer, "awq_weights"):

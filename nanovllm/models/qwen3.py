@@ -181,9 +181,12 @@ class Qwen3DecoderLayer(nn.Module):
         ascend_attention: str = "reference",
         ascend_awq: str = "reference",
         ascend_fused_ops: bool = False,
+        use_awq: bool = True,
     ) -> None:
         super().__init__()
-        awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None), cann=ascend_awq == "cann")
+        awq = None
+        if use_awq:
+            awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None), cann=ascend_awq == "cann")
         self.self_attn = Qwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -239,11 +242,15 @@ class Qwen3Model(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
+        *, awq_dense_layers: tuple[int, ...] = (),
         **layer_options,
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, **layer_options) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([
+            Qwen3DecoderLayer(config, use_awq=index not in awq_dense_layers, **layer_options)
+            for index in range(config.num_hidden_layers)
+        ])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps,
                             compiled=layer_options.get("backend", "cuda") == "cuda",
                             cann=layer_options.get("ascend_fused_ops", False))

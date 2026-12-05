@@ -15,6 +15,15 @@ python -m unittest discover -s tests -v
 
 Qwen3-4B AWQ 需要 `.[awq]`，固定 PyTorch 与 vLLM 的兼容版本后再装。当前实验机的 vLLM 为 0.34，AWQ 只借用其 Triton 矩阵乘与解包。FlashAttention 正式数据用 2.8.3.post2 的官方源码构建，针对 SM120 并以 C++20 编译。AWQ 和原生 FlashAttention 各自第一次运行会编译内核。用本地模型快照复跑可以开启 `TRANSFORMERS_OFFLINE=1`。 [FlashAttention 安装说明](https://github.com/Dao-AILab/flash-attention#installation-and-features) · [vLLM AWQ 后端](https://docs.vllm.ai/en/v0.34.0/api/vllm/model_executor/layers/quantization/auto_awq/)
 
+如需重编本次 SM120 wheel，在单独目录解开 PyPI 的 `flash_attn` 2.8.3.post2 源码，确保 `CUDA_HOME` 目录中的 `bin/nvcc` 和 CUDA 头文件同属 13.5。在与目标 PyTorch 相同的 Python 环境中，把该源码副本 `setup.py` 的 C++17 编译选项改成 C++20，再执行以下命令。`MAX_JOBS` 可按主机内存调整，CUDA 大型模板编译的内存占用较高。
+
+```bash
+cd /path/to/flash-attn-source
+FLASH_ATTN_CUDA_ARCHS=120 FLASH_ATTENTION_FORCE_BUILD=TRUE MAX_JOBS=4 NVCC_THREADS=2 \
+  python -m pip wheel --no-build-isolation --no-deps --wheel-dir ./wheels .
+python -m pip install --no-deps ./wheels/flash_attn-*.whl
+```
+
 ## 原版与当前实现
 
 原版目录用 `git archive` 导出固定上游提交。计时入口取 `ad36f55`，在原版目录调用。保存两份独立结果以便分析 CUDA Graph。
@@ -46,6 +55,20 @@ python bench_workloads.py --model "$target" --speculative-tokens 4 --speculation
 python bench_verify_logits.py --model "$target" --fp32-logits
 ```
 
+4B 融合对照使用本地稠密 Qwen3-4B 检查点和相同的 0.6B 草稿。三组都打开相同融合项，并记录重复次数与 FP32 logits 设置。
+
+```bash
+target4="$HOME/huggingface/Qwen3-4B"
+for k in 0 4 8; do
+  draft_args=()
+  if [ "$k" != 0 ]; then draft_args+=(--draft-model "$draft" --speculative-tokens "$k"); fi
+  python bench_workloads.py --model "$target4" --fp32-logits --fuse-qk-rope --fuse-kv-write \
+    --fuse-mlp-activation --compile-shape-limit 48 --temperature 0.6 --constrained-json \
+    --output-tokens 96 --repetitions 3 --max-kv-cache-blocks 12 --gpu-memory-utilization 0.94 \
+    "${draft_args[@]}"
+done
+```
+
 ## KV、在线服务与长上下文
 
 ```bash
@@ -65,7 +88,7 @@ done
 python bench_profile.py --model "$target" --input-tokens 2048 --steps 16 --trace graph.trace.json
 
 ncu --profile-from-start off --launch-count 2 --clock-control none --cache-control none \
-  --kernel-name 'regex:.*(gemm|gemv|flash_fwd).*' \
+  --kernel-name-base demangled --kernel-name 'regex:.*(gemm|gemv|xmma|cutlass|flash_fwd).*' \
   --metrics dram__bytes_read.sum,dram__bytes_write.sum,gpu__time_duration.sum --csv \
   python bench_profile.py --model "$target" --eager --input-tokens 2048 --hardware-range
 
@@ -89,4 +112,5 @@ python bench_mmlu.py --model "$awq" --model-dtype float16 \
 ```bash
 pip install 'jsonschema==4.25.1'
 python benchmarks/check_json.py --output json-validity.csv /path/to/workloads-*.jsonl
+python benchmarks/pack_cuda_evidence.py /path/to/experiments SpecVllm-cuda-evidence.zip
 ```

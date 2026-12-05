@@ -57,6 +57,7 @@ class ModelRunner:
                 fuse_qk_rope=config.fuse_qk_rope, fuse_kv_write=config.fuse_kv_write,
                 fuse_mlp_activation=config.fuse_mlp_activation,
                 backend=config.backend,
+                ascend_attention=config.ascend_attention,
             )
             load_model(self.model, config.model)
             self.sampler = Sampler(compiled=config.backend == "cuda")

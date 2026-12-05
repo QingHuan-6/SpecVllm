@@ -31,6 +31,7 @@ class Qwen3Attention(nn.Module):
         fuse_qk_rope: bool = False,
         fuse_kv_write: bool = False,
         backend: str = "cuda",
+        ascend_attention: str = "reference",
     ) -> None:
         super().__init__()
         tp_size = dist.get_world_size()
@@ -76,6 +77,8 @@ class Qwen3Attention(nn.Module):
         )
         if backend == "cuda":
             from nanovllm.layers.attention import Attention
+        elif ascend_attention == "cann":
+            from nanovllm.layers.reference_attention import CannPagedAttention as Attention
         else:
             from nanovllm.layers.reference_attention import ReferenceAttention as Attention
 
@@ -172,6 +175,7 @@ class Qwen3DecoderLayer(nn.Module):
         *, w8a8: bool = False, fuse_qk_rope: bool = False, fuse_kv_write: bool = False,
         fuse_mlp_activation: bool = False,
         backend: str = "cuda",
+        ascend_attention: str = "reference",
     ) -> None:
         super().__init__()
         awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None))
@@ -190,6 +194,7 @@ class Qwen3DecoderLayer(nn.Module):
             fuse_qk_rope=fuse_qk_rope,
             fuse_kv_write=fuse_kv_write,
             backend=backend,
+            ascend_attention=ascend_attention,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,

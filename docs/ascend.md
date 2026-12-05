@@ -36,3 +36,7 @@ python bench_online.py --backend ascend --model "$target" --policy slo \
 当前开发机的 WSL 中没有 TorchNPU、`npu-smi` 或可见的 `/dev/davinci0`。CPU 对照覆盖了分块 prefill、跨页验证、树掩码和路径提交。端到端测试从一个小型 Qwen3 检查点加载权重，经正常 LLM 入口完成投机生成，10 个 greedy 输出与 Transformers 一致。真机测量需要可用的昇腾卡与匹配环境。参考模式使用单卡和未压缩 KV。
 
 取得真机后，先和参考路径对照分页 attention、KV 写入和输入布局，再替换为对应卡型的 CANN 算子。稠密 Qwen3 的 W8A8、W4A16 与融合项按具体卡型、CANN 版本、检查点布局和算子支持分别验收。vLLM-Ascend 的 W4A16 量化设计还包含面向 MoE 专家层的实现，需要确认稠密投影支持。[vLLM-Ascend 后端](https://github.com/vllm-project/vllm-ascend) · [Ascend 量化设计文档](https://docs.vllm.ai/projects/ascend/en/main/developer_guide/Design_Documents/quantization.html)
+
+`--ascend-attention cann` 启用待实机验证的单 token CANN 分页注意力，直接以 BSH 读取预分配的 KV 页。prefill、树验证和多位置验证仍走通用 PyTorch 计算。用相同 prompt 对照两个模式的输出和延迟，再根据实际卡型选择是否启用。[TorchNPU 分页增量注意力](https://github.com/Ascend/op-plugin/blob/master/docs/zh/custom_APIs/torch_npu/torch_npu-npu_incre_flash_attention.md)
+
+权重量化入口支持两种待实机验证的路径。`--weight-quantization w8a8 --model-dtype bfloat16` 从稠密检查点加载逐通道 INT8 权重，在昇腾上调用 `npu_dynamic_quant` 和 `npu_quant_matmul`。FP16 的 Qwen3 AWQ 检查点可用通用 PyTorch 反量化后再执行矩阵乘，以便独立检查 4-bit 打包的权重布局。W4A16 fused GEMM 仍需接入对应卡型的算子。CPU 测试核对了 AWQ 解包数值和 W8A8 接口形状。[TorchNPU CANN 量化矩阵乘](https://github.com/Ascend/op-plugin/blob/master/docs/zh/custom_APIs/torch_npu/torch_npu-npu_quant_matmul.md)

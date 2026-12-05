@@ -14,11 +14,13 @@ class AWQTest(unittest.TestCase):
         linear = nn.Module()
         linear.tp_size = 1
         old_dtype = torch.get_default_dtype()
+        old_device = torch.get_default_device()
         try:
             torch.set_default_dtype(torch.float16)
-            with torch.device("cuda"):
-                awq = AWQWeights(linear, AWQConfig(32), 128, 96)
+            torch.set_default_device("cuda")
+            awq = AWQWeights(linear, AWQConfig(32), 128, 96)
         finally:
+            torch.set_default_device(old_device)
             torch.set_default_dtype(old_dtype)
 
         awq.set_partitions((64, 32))

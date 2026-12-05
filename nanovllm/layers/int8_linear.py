@@ -37,13 +37,6 @@ def _int8_gemm(
     tl.store(OUTPUT + rows[:, None] * N + cols[None, :], scaled, (rows[:, None] < M) & (cols[None, :] < N))
 
 
-def quantize_weights(weight, device):
-    # 一次只转换一个检查点投影，常驻权重为 INT8，每个输出通道有一个 FP32 比例。
-    values = weight.to(device=device, dtype=torch.float32)
-    scales = (values.abs().amax(dim=1, keepdim=True) / 127).clamp_min_(1e-12)
-    return (values / scales + 0.5).floor_().clamp_(-127, 127).to(torch.int8), scales
-
-
 def dynamic_int8_linear(x, weight, weight_scale, bias=None):
     columns = x.shape[-1]
     rows = x.reshape(-1, columns).contiguous()

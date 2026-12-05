@@ -79,6 +79,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
     parser.add_argument("--backend", choices=("cuda", "ascend"), default="cuda")
+    parser.add_argument("--ascend-attention", choices=("reference", "cann"), default="reference")
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
     parser.add_argument("--fp32-logits", action="store_true")
@@ -127,6 +128,7 @@ def main():
     engine = LLM(
         str(model),
         backend=args.backend,
+        ascend_attention=args.ascend_attention,
         model_dtype=args.model_dtype,
         weight_quantization=args.weight_quantization,
         fp32_logits=args.fp32_logits,
@@ -163,6 +165,7 @@ def main():
     metadata = {
         "model": str(model),
         "backend": config.backend,
+        "ascend_attention": config.ascend_attention if config.backend == "ascend" else None,
         "accelerator": accelerator.get_device_name(),
         "gpu": accelerator.get_device_name() if config.backend == "cuda" else None,
         "torch": torch.__version__,

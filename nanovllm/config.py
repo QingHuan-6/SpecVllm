@@ -10,6 +10,7 @@ from transformers import AutoConfig
 class Config:
     model: str
     backend: str = "cuda"
+    ascend_attention: str = "reference"
     # prefill 每一步的 token 预算，以及一次最多选入多少条请求。
     max_num_batched_tokens: int = 16384
     max_num_seqs: int = 512
@@ -49,6 +50,10 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         if self.backend not in ("cuda", "ascend"):
             raise ValueError("backend must be cuda or ascend")
+        if self.ascend_attention not in ("reference", "cann") or (
+            self.ascend_attention == "cann" and self.backend != "ascend"
+        ):
+            raise ValueError("CANN attention requires backend=ascend")
         if self.backend == "ascend":
             self.enforce_eager = True
             if self.tensor_parallel_size != 1 or self.kv_cache_dtype != "auto" or self.kv_sparse_mode != "none":
@@ -85,10 +90,6 @@ class Config:
         if not (self.ttft_slo_ms > 0 and self.tpot_slo_ms > 0):
             raise ValueError("TTFT and TPOT budgets must be positive")
         self.hf_config = AutoConfig.from_pretrained(self.model)
-        if self.backend == "ascend" and (
-            self.weight_quantization != "auto" or getattr(self.hf_config, "quantization_config", None)
-        ):
-            raise ValueError("The Ascend reference path requires a dense checkpoint")
         if self.weight_quantization not in ("auto", "w8a8"):
             raise ValueError("weight_quantization must be auto or w8a8")
         if self.weight_quantization == "w8a8" and (
@@ -99,6 +100,8 @@ class Config:
             if self.model_dtype not in ("bfloat16", "float16"):
                 raise ValueError("model_dtype must be auto, bfloat16 or float16")
             self.hf_config.dtype = getattr(torch, self.model_dtype)
+        if self.backend == "ascend" and self.weight_quantization == "w8a8" and self.hf_config.dtype != torch.bfloat16:
+            raise ValueError("The Ascend dynamic W8A8 path uses BF16 activations and output")
         if self.yarn_factor is not None:
             if not math.isfinite(self.yarn_factor) or self.yarn_factor < 1 or self.yarn_original_positions < 1:
                 raise ValueError("YaRN requires a finite factor >= 1 and a positive original context length")

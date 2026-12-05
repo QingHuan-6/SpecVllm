@@ -2,7 +2,8 @@ import unittest
 
 import torch
 
-from nanovllm.layers.int8_linear import dynamic_int8_linear, quantize_weights
+from nanovllm.layers.int8_linear import dynamic_int8_linear
+from nanovllm.layers.quantized_linear import quantize_weights
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")

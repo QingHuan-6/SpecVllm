@@ -62,19 +62,39 @@ class ReferenceAttention(nn.Module):
         if self.k_cache.numel() and not cache_written:
             self.write_cache(k, v, context.slot_mapping)
 
+        if not context.is_prefill:
+            return self.decode(q, tables, context.context_lens, context.decode_query_len)
         output = []
-        if context.is_prefill:
-            offsets = context.cu_seqlens_q.tolist()
-            key_offsets = context.cu_seqlens_k.tolist()
-            for row, (start, end) in enumerate(zip(offsets, offsets[1:])):
-                if tables is None:
-                    key, value = k[start:end], v[start:end]
-                else:
-                    key, value = self.read_blocks(tables[row], key_offsets[row + 1] - key_offsets[row])
-                output.append(self.attend(q[start:end], key, value))
-        else:
-            query_len = context.decode_query_len
-            for row, length in enumerate(context.context_lens.tolist()):
-                key, value = self.read_blocks(tables[row], length)
-                output.append(self.attend(q[row * query_len:(row + 1) * query_len], key, value))
+        offsets = context.cu_seqlens_q.tolist()
+        key_offsets = context.cu_seqlens_k.tolist()
+        for row, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            if tables is None:
+                key, value = k[start:end], v[start:end]
+            else:
+                key, value = self.read_blocks(tables[row], key_offsets[row + 1] - key_offsets[row])
+            output.append(self.attend(q[start:end], key, value))
         return torch.cat(output, dim=0)
+
+    def decode(self, q, tables, lengths, query_len):
+        output = []
+        for row, length in enumerate(lengths.tolist()):
+            key, value = self.read_blocks(tables[row], length)
+            output.append(self.attend(q[row * query_len:(row + 1) * query_len], key, value))
+        return torch.cat(output, dim=0)
+
+
+class CannPagedAttention(ReferenceAttention):
+    def decode(self, q, tables, lengths, query_len):
+        if query_len != 1:
+            return super().decode(q, tables, lengths, query_len)
+        import torch_npu
+
+        # BSH + [物理页, 页内 token, KV 头数 * 头宽] 可直接使用已分配页，无需搬运历史缓存。
+        query = q.flatten(1).unsqueeze(1).contiguous()
+        output = torch_npu.npu_incre_flash_attention(
+            query, self.k_cache.flatten(2), self.v_cache.flatten(2),
+            num_heads=self.num_heads, num_key_value_heads=self.num_kv_heads,
+            block_size=self.k_cache.shape[1], block_table=tables.clamp_min(0),
+            actual_seq_lengths=lengths.tolist(), scale_value=self.scale, input_layout="BSH", inner_precise=0,
+        )
+        return output.reshape_as(q)

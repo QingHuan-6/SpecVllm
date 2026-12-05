@@ -27,10 +27,12 @@ class LLMEngine:
         if config.num_speculative_tokens and config.speculation_method == "draft_model":
             draft_config = Config(
                 config.draft_model, backend=config.backend, max_num_batched_tokens=config.max_num_batched_tokens,
+                ascend_attention=config.ascend_attention,
                 max_num_seqs=config.max_num_seqs, max_model_len=config.max_model_len,
                 enforce_eager=config.enforce_eager, kvcache_block_size=config.kvcache_block_size,
                 yarn_factor=config.yarn_factor, yarn_original_positions=config.yarn_original_positions,
                 fp32_logits=config.fp32_logits,
+                model_dtype=config.model_dtype,
             )
             draft_tokenizer = AutoTokenizer.from_pretrained(draft_config.model, use_fast=True)
             if (draft_config.hf_config.vocab_size != config.hf_config.vocab_size

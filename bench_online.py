@@ -104,6 +104,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--backend", choices=("cuda", "ascend"), default="cuda")
+    parser.add_argument("--ascend-attention", choices=("reference", "cann"), default="reference")
     parser.add_argument("--draft-model", type=Path)
     parser.add_argument("--speculative-tokens", type=int, default=0)
     parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
@@ -124,6 +125,7 @@ def main():
     engine = LLM(
         str(args.model.expanduser()),
         backend=args.backend,
+        ascend_attention=args.ascend_attention,
         draft_model=str(args.draft_model.expanduser()) if args.draft_model else None,
         num_speculative_tokens=args.speculative_tokens, adaptive_speculation=args.adaptive_speculation,
         speculation_method=args.speculation_method,

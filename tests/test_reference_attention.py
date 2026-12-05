@@ -1,10 +1,13 @@
 import unittest
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 
 from nanovllm.engine.speculative_tree import TokenTree
-from nanovllm.layers.reference_attention import ReferenceAttention
+from nanovllm.layers.reference_attention import CannPagedAttention, ReferenceAttention
 from nanovllm.utils.context import TreeContext, reset_context, set_context
 
 
@@ -58,6 +61,27 @@ class ReferenceAttentionTest(unittest.TestCase):
         keys, values, write_back = context.updates[0]
         write_back(keys[[0, 2]], values[[0, 2]], torch.tensor([11, 12]))
         torch.testing.assert_close(self.attention.k_cache.flatten(0, 1)[[11, 12]], k[[0, 2]])
+
+    def test_cann_paged_decode_uses_existing_cache_storage(self):
+        q, k, v = self.random(5)
+        cann = CannPagedAttention(4, 8, 8**-0.5, 2)
+        cann.k_cache, cann.v_cache = self.attention.k_cache, self.attention.v_cache
+        cann.write_cache(k, v, torch.tensor([12, 13, 14, 15, 0]))
+        tables = torch.tensor([[3, 0], [3, -1]], dtype=torch.int32)
+
+        def kernel(query, keys, values, **kwargs):
+            self.assertEqual(query.shape, (2, 1, 32))
+            self.assertEqual(keys.shape, (4, 4, 16))
+            self.assertEqual(keys.data_ptr(), cann.k_cache.data_ptr())
+            self.assertEqual(values.data_ptr(), cann.v_cache.data_ptr())
+            self.assertEqual(kwargs["actual_seq_lengths"], [5, 4])
+            self.assertEqual(kwargs["num_key_value_heads"], 2)
+            self.assertEqual(kwargs["block_table"].tolist(), [[3, 0], [3, 0]])
+            return query
+
+        stub = SimpleNamespace(npu_incre_flash_attention=kernel)
+        with patch.dict(sys.modules, {"torch_npu": stub}):
+            self.assertTrue(cann.decode(q[:2], tables, torch.tensor([5, 4]), 1).equal(q[:2]))
 
 
 if __name__ == "__main__":

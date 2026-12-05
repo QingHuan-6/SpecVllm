@@ -25,15 +25,18 @@ class AWQWeights:
 
     def __init__(self, linear, config: AWQConfig, inputs: int, outputs: int):
         if linear.tp_size != 1 or inputs % config.group_size or outputs % self.pack_factor:
-            raise ValueError("AWQ requires one GPU and projection dimensions aligned to the group and pack sizes")
+            raise ValueError("AWQ requires one device and projection dimensions aligned to the group and pack sizes")
         if torch.get_default_dtype() != torch.float16:
             raise ValueError("AWQ requires FP16 activations")
-        try:
-            from vllm.model_executor.layers.quantization.awq_triton import awq_dequantize_triton, awq_gemm_triton
-        except ImportError as exc:
-            raise ImportError("Install the 'awq' extra to load AWQ checkpoints") from exc
-        self.dequantize = awq_dequantize_triton
-        self.gemm = awq_gemm_triton
+        self.group_size = config.group_size
+        self.gemm = None
+        if torch.get_default_device().type == "cuda":
+            try:
+                from vllm.model_executor.layers.quantization.awq_triton import awq_dequantize_triton, awq_gemm_triton
+            except ImportError as exc:
+                raise ImportError("Install the 'awq' extra to load AWQ checkpoints on CUDA") from exc
+            self.dequantize = awq_dequantize_triton
+            self.gemm = awq_gemm_triton
         self.partitions = ()
         packed_outputs = outputs // self.pack_factor
         groups = inputs // config.group_size
@@ -66,10 +69,46 @@ class AWQWeights:
         qweight, scales, qzeros = linear.qweight, linear.scales, linear.qzeros
         rows = x.reshape(-1, x.shape[-1])
         # 与 vLLM AWQ 相同，小批解码融合解包和 GEMM，大批 prefill 复用 FP16 GEMM。
-        if rows.shape[0] >= 256:
+        if self.gemm is None:
+            output = rows @ unpack_awq(qweight, qzeros, scales, self.group_size)
+        elif rows.shape[0] >= 256:
             output = rows @ self.dequantize(qweight, scales, qzeros)
         else:
             output = self.gemm(rows, qweight, scales, qzeros, self.pack_factor)
         if bias is not None:
             output = output + bias
         return output.reshape(*x.shape[:-1], -1)
+
+
+def unpack_awq(weight, zeros, scales, group_size):
+    """从 AutoAWQ GEMM 的位序恢复按输入组缩放的 16 位权重。"""
+    shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int32, device=weight.device)
+
+    def unpack(packed):
+        return ((packed.unsqueeze(-1) >> shifts) & 15).flatten(-2)
+
+    groups, outputs = scales.shape
+    packed_weight = unpack(weight).view(groups, group_size, outputs)
+    zero_points = unpack(zeros).unsqueeze(1)
+    return ((packed_weight - zero_points).to(scales.dtype) * scales.unsqueeze(1)).flatten(0, 1)
+
+
+def quantize_weights(weight, device):
+    # 从稠密检查点逐投影转换，用每个输出通道的 FP32 量化比例。
+    values = weight.to(device=device, dtype=torch.float32)
+    scales = (values.abs().amax(dim=1, keepdim=True) / 127).clamp_min_(1e-12)
+    return (values / scales + 0.5).floor_().clamp_(-127, 127).to(torch.int8), scales
+
+
+def ascend_int8_linear(x, weight, weight_scale, bias):
+    import torch_npu
+
+    rows = x.reshape(-1, x.shape[-1]).contiguous()
+    activations, row_scale = torch_npu.npu_dynamic_quant(rows)
+    result = torch_npu.npu_quant_matmul(
+        activations, weight.transpose(0, 1), weight_scale.flatten(),
+        pertoken_scale=row_scale.flatten(), output_dtype=x.dtype,
+    )
+    if bias is not None:
+        result = result + bias
+    return result.reshape(*x.shape[:-1], weight.shape[0])

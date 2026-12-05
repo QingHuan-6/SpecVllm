@@ -38,6 +38,7 @@ class Config:
     fuse_mlp_activation: bool = False
     num_kvcache_blocks: int = -1
     draft_model: str | None = None
+    draft_weight_quantization: str = "auto"
     num_speculative_tokens: int = 0
     speculation_method: str = "draft_model"
     adaptive_speculation: bool = False
@@ -73,6 +74,11 @@ class Config:
             raise ValueError("Speculative decoding requires tensor_parallel_size=1")
         if self.num_speculative_tokens and self.speculation_method == "draft_model" and not self.draft_model:
             raise ValueError("Neural speculation requires a draft_model")
+        if self.draft_weight_quantization != "auto" and (
+            self.draft_weight_quantization != "w8a8" or not self.num_speculative_tokens
+            or self.speculation_method != "draft_model"
+        ):
+            raise ValueError("Draft W8A8 requires an active neural draft model")
         if self.scheduling_policy not in ("prefill", "decode", "slo", "slo_admit", "mixed"):
             raise ValueError("scheduling_policy must be prefill, decode, slo, slo_admit or mixed")
         if self.scheduling_policy == "mixed" and (self.tensor_parallel_size != 1 or self.kv_sparse_mode != "none"):

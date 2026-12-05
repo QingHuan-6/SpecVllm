@@ -10,6 +10,12 @@
 
 A lightweight vLLM implementation built from scratch.
 
+## SpecVllm 毕业设计
+
+- [设计计划](plan.md) 包含任务范围、模型显存预算和实现参考。
+- [CUDA 复现步骤](docs/cuda-repro.md) 包含原版基线、投机解码、SLO、低比特和长上下文的命令。
+- [CUDA 实验报告](docs/cuda-report.md) 与 [论文材料](docs/thesis-material.md) 收录结果、消融、局限和参考文献。
+
 ## Key Features
 
 * 🚀 **Fast offline inference** - Comparable inference speeds to vLLM

@@ -89,6 +89,7 @@ def main():
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--draft-model", type=Path, help="投机解码使用的本地草稿模型目录")
+    parser.add_argument("--draft-weight-quantization", choices=("auto", "w8a8"), default="auto")
     parser.add_argument("--speculative-tokens", type=int, default=0)
     parser.add_argument("--speculation-method", choices=("draft_model", "ngram", "ngram_tree"), default="draft_model")
     parser.add_argument("--adaptive-speculation", action="store_true")
@@ -145,6 +146,7 @@ def main():
         max_kv_cache_blocks=args.max_kv_cache_blocks,
         yarn_factor=args.yarn_factor,
         draft_model=str(draft) if draft is not None else None,
+        draft_weight_quantization=args.draft_weight_quantization,
         num_speculative_tokens=args.speculative_tokens,
         speculation_method=args.speculation_method,
         adaptive_speculation=args.adaptive_speculation,
@@ -189,6 +191,7 @@ def main():
         "seed": args.seed,
         "temperature": args.temperature,
         "draft_model": str(draft) if args.speculative_tokens else None,
+        "draft_weight_quantization": args.draft_weight_quantization,
         "speculative_tokens": args.speculative_tokens,
         "speculation_method": args.speculation_method,
         "adaptive_speculation": args.adaptive_speculation,

@@ -135,7 +135,7 @@ def main():
         ("2026-12-04-cuda-w8a8-and-sparse", ("sparse-*.jsonl", "w8a8.jsonl")),
         ("2026-12-04-cuda-fusion-and-verifier", ("fusion-*.jsonl",)),
         ("2026-12-05-cuda-ablation", ("decode-mixed-*.jsonl",)),
-        ("2026-12-05-cuda-final-sweep", ("decode-splits-*.jsonl", "decode-mixed-*.jsonl")),
+        ("2026-12-05-cuda-final-sweep", ("decode-splits-*.jsonl", "decode-mixed-*.jsonl", "decode-kv-paired-*.jsonl")),
     ) for pattern in patterns for path in (root / folder).glob(pattern))
     args.output.mkdir(parents=True, exist_ok=True)
     for name, table in (
@@ -146,7 +146,10 @@ def main():
                             quality / "mmlu-dense.jsonl")),
         ("retrieval", retrieval_table(sorted([*quality.glob("retrieval-*.jsonl"), *followup.glob("retrieval-*.jsonl")]))),
         ("verification", verification_table(sorted(fusion.glob("verify-*.jsonl")))),
-        ("workloads", workloads_table(sorted([*followup.glob("workloads-*.jsonl"), *ablation.glob("workloads-*.jsonl")]))),
+        ("workloads", workloads_table(sorted([
+            *followup.glob("workloads-*.jsonl"), *ablation.glob("workloads-*.jsonl"),
+            *final_sweep.glob("workloads-*.jsonl"),
+        ]))),
     ):
         csv_table(args.output / f"{name}.csv", list(table))
 

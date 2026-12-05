@@ -32,6 +32,7 @@ class Qwen3Attention(nn.Module):
         fuse_kv_write: bool = False,
         backend: str = "cuda",
         ascend_attention: str = "reference",
+        ascend_fused_ops: bool = False,
     ) -> None:
         super().__init__()
         tp_size = dist.get_world_size()
@@ -74,6 +75,7 @@ class Qwen3Attention(nn.Module):
             base=rope_theta,
             yarn=YarnScaling.from_config(rope_scaling, max_position),
             compiled=backend == "cuda",
+            cann=ascend_fused_ops,
         )
         if backend == "cuda":
             from nanovllm.layers.attention import Attention
@@ -89,8 +91,8 @@ class Qwen3Attention(nn.Module):
             self.num_kv_heads,
         )
         if not self.qkv_bias:
-            self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps, compiled=backend == "cuda")
-            self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps, compiled=backend == "cuda")
+            self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps, compiled=backend == "cuda", cann=ascend_fused_ops)
+            self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps, compiled=backend == "cuda", cann=ascend_fused_ops)
 
     def forward(
         self,
@@ -135,6 +137,7 @@ class Qwen3MLP(nn.Module):
         w8a8: bool = False,
         fuse_activation: bool = False,
         compiled: bool = True,
+        ascend_fused_ops: bool = False,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -157,7 +160,7 @@ class Qwen3MLP(nn.Module):
 
             self.act_fn = silu_and_mul
         else:
-            self.act_fn = SiluAndMul(compiled=compiled)
+            self.act_fn = SiluAndMul(compiled=compiled, cann=ascend_fused_ops)
 
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
@@ -176,9 +179,11 @@ class Qwen3DecoderLayer(nn.Module):
         fuse_mlp_activation: bool = False,
         backend: str = "cuda",
         ascend_attention: str = "reference",
+        ascend_awq: str = "reference",
+        ascend_fused_ops: bool = False,
     ) -> None:
         super().__init__()
-        awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None))
+        awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None), cann=ascend_awq == "cann")
         self.self_attn = Qwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -195,6 +200,7 @@ class Qwen3DecoderLayer(nn.Module):
             fuse_kv_write=fuse_kv_write,
             backend=backend,
             ascend_attention=ascend_attention,
+            ascend_fused_ops=ascend_fused_ops,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
@@ -204,9 +210,12 @@ class Qwen3DecoderLayer(nn.Module):
             w8a8=w8a8,
             fuse_activation=fuse_mlp_activation,
             compiled=backend == "cuda",
+            ascend_fused_ops=ascend_fused_ops,
         )
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, compiled=backend == "cuda")
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, compiled=backend == "cuda")
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, compiled=backend == "cuda",
+                                       cann=ascend_fused_ops)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, compiled=backend == "cuda",
+                                                cann=ascend_fused_ops)
 
     def forward(
         self,
@@ -236,7 +245,8 @@ class Qwen3Model(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList([Qwen3DecoderLayer(config, **layer_options) for _ in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps,
-                            compiled=layer_options.get("backend", "cuda") == "cuda")
+                            compiled=layer_options.get("backend", "cuda") == "cuda",
+                            cann=layer_options.get("ascend_fused_ops", False))
 
     def forward(
         self,

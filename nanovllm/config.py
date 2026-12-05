@@ -11,6 +11,8 @@ class Config:
     model: str
     backend: str = "cuda"
     ascend_attention: str = "reference"
+    ascend_awq: str = "reference"
+    ascend_fused_ops: bool = False
     # prefill 每一步的 token 预算，以及一次最多选入多少条请求。
     max_num_batched_tokens: int = 16384
     max_num_seqs: int = 512
@@ -54,6 +56,10 @@ class Config:
             self.ascend_attention == "cann" and self.backend != "ascend"
         ):
             raise ValueError("CANN attention requires backend=ascend")
+        if self.ascend_awq not in ("reference", "cann") or (self.ascend_awq == "cann" and self.backend != "ascend"):
+            raise ValueError("CANN AWQ requires backend=ascend")
+        if self.ascend_fused_ops and self.backend != "ascend":
+            raise ValueError("CANN fusion requires backend=ascend")
         if self.backend == "ascend":
             self.enforce_eager = True
             if self.tensor_parallel_size != 1 or self.kv_cache_dtype != "auto" or self.kv_sparse_mode != "none":
@@ -90,6 +96,10 @@ class Config:
         if not (self.ttft_slo_ms > 0 and self.tpot_slo_ms > 0):
             raise ValueError("TTFT and TPOT budgets must be positive")
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if self.ascend_awq == "cann":
+            quantization = getattr(self.hf_config, "quantization_config", None) or {}
+            if quantization.get("quant_method") != "awq" or quantization.get("group_size") not in (64, 128):
+                raise ValueError("CANN AWQ requires an AWQ checkpoint with group size 64 or 128")
         if self.weight_quantization not in ("auto", "w8a8"):
             raise ValueError("weight_quantization must be auto or w8a8")
         if self.weight_quantization == "w8a8" and (

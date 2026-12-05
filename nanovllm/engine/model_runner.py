@@ -58,8 +58,14 @@ class ModelRunner:
                 fuse_mlp_activation=config.fuse_mlp_activation,
                 backend=config.backend,
                 ascend_attention=config.ascend_attention,
+                ascend_awq=config.ascend_awq,
+                ascend_fused_ops=config.ascend_fused_ops,
             )
             load_model(self.model, config.model)
+            if config.ascend_awq == "cann":
+                for layer in self.model.modules():
+                    if hasattr(layer, "awq_weights"):
+                        layer.awq_weights.prepare_cann(layer)
             self.sampler = Sampler(compiled=config.backend == "cuda")
             load_peak = self.accelerator.max_memory_allocated()
             # 先测预热时的显存峰值，再决定给 KV 池留多少显存。

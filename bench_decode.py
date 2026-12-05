@@ -80,6 +80,8 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
     parser.add_argument("--backend", choices=("cuda", "ascend"), default="cuda")
     parser.add_argument("--ascend-attention", choices=("reference", "cann"), default="reference")
+    parser.add_argument("--ascend-awq", choices=("reference", "cann"), default="reference")
+    parser.add_argument("--ascend-fused-ops", action="store_true")
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
     parser.add_argument("--fp32-logits", action="store_true")
@@ -129,6 +131,8 @@ def main():
         str(model),
         backend=args.backend,
         ascend_attention=args.ascend_attention,
+        ascend_awq=args.ascend_awq,
+        ascend_fused_ops=args.ascend_fused_ops,
         model_dtype=args.model_dtype,
         weight_quantization=args.weight_quantization,
         fp32_logits=args.fp32_logits,
@@ -166,6 +170,8 @@ def main():
         "model": str(model),
         "backend": config.backend,
         "ascend_attention": config.ascend_attention if config.backend == "ascend" else None,
+        "ascend_awq": config.ascend_awq if config.backend == "ascend" else None,
+        "ascend_fused_ops": config.ascend_fused_ops,
         "accelerator": accelerator.get_device_name(),
         "gpu": accelerator.get_device_name() if config.backend == "cuda" else None,
         "torch": torch.__version__,

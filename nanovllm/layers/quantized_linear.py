@@ -7,9 +7,10 @@ from torch import nn
 @dataclass(frozen=True)
 class AWQConfig:
     group_size: int
+    cann: bool = False
 
     @classmethod
-    def from_checkpoint(cls, config):
+    def from_checkpoint(cls, config, *, cann=False):
         if not config:
             return None
         if (config.get("quant_method") != "awq" or config.get("bits") != 4
@@ -17,7 +18,7 @@ class AWQConfig:
                 or config.get("group_size") not in (32, 64, 128)
                 or config.get("modules_to_not_convert")):
             raise ValueError("Expected a groupwise 4-bit AWQ GEMM checkpoint for all Qwen3 projections")
-        return cls(config["group_size"])
+        return cls(config["group_size"], cann)
 
 
 class AWQWeights:
@@ -29,6 +30,7 @@ class AWQWeights:
         if torch.get_default_dtype() != torch.float16:
             raise ValueError("AWQ requires FP16 activations")
         self.group_size = config.group_size
+        self.cann = config.cann
         self.gemm = None
         if torch.get_default_device().type == "cuda":
             try:
@@ -69,7 +71,13 @@ class AWQWeights:
         qweight, scales, qzeros = linear.qweight, linear.scales, linear.qzeros
         rows = x.reshape(-1, x.shape[-1])
         # 与 vLLM AWQ 相同，小批解码融合解包和 GEMM，大批 prefill 复用 FP16 GEMM。
-        if self.gemm is None:
+        if self.cann:
+            import torch_npu
+
+            output = torch_npu.npu_weight_quant_batchmatmul(
+                rows.contiguous(), qweight, scales, qzeros, antiquant_group_size=self.group_size,
+            )
+        elif self.gemm is None:
             output = rows @ unpack_awq(qweight, qzeros, scales, self.group_size)
         elif rows.shape[0] >= 256:
             output = rows @ self.dequantize(qweight, scales, qzeros)
@@ -79,17 +87,26 @@ class AWQWeights:
             output = output + bias
         return output.reshape(*x.shape[:-1], -1)
 
+    def prepare_cann(self, linear):
+        import torch_npu
+
+        # AutoAWQ 使用无符号值。CANN 使用有符号 INT4，零点随权重一同平移。
+        values = unpack_awq_values(linear.qweight) - 8
+        offsets = (8 - unpack_awq_values(linear.qzeros)).to(linear.scales.dtype)
+        linear.qweight.data = torch_npu.npu_convert_weight_to_int4pack(values)
+        linear.qzeros.data = offsets
+
+
+def unpack_awq_values(packed):
+    shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int32, device=packed.device)
+    return ((packed.unsqueeze(-1) >> shifts) & 15).flatten(-2)
+
 
 def unpack_awq(weight, zeros, scales, group_size):
     """从 AutoAWQ GEMM 的位序恢复按输入组缩放的 16 位权重。"""
-    shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int32, device=weight.device)
-
-    def unpack(packed):
-        return ((packed.unsqueeze(-1) >> shifts) & 15).flatten(-2)
-
     groups, outputs = scales.shape
-    packed_weight = unpack(weight).view(groups, group_size, outputs)
-    zero_points = unpack(zeros).unsqueeze(1)
+    packed_weight = unpack_awq_values(weight).view(groups, group_size, outputs)
+    zero_points = unpack_awq_values(zeros).unsqueeze(1)
     return ((packed_weight - zero_points).to(scales.dtype) * scales.unsqueeze(1)).flatten(0, 1)
 
 

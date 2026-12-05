@@ -67,6 +67,8 @@ def main():
     parser.add_argument("--token-budget", type=int, default=4096)
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
+    parser.add_argument("--awq-dense-model", type=Path)
+    parser.add_argument("--awq-dense-layers", nargs="+", type=int, default=[])
     args = parser.parse_args()
     if min(args.shots, args.per_subject) < 0 or min(args.batch_size, args.token_budget) < 1:
         parser.error("Use nonnegative shot and subject counts and positive batch budgets")
@@ -79,6 +81,8 @@ def main():
         str(args.model.expanduser()), max_model_len=args.token_budget, max_num_batched_tokens=args.token_budget,
         max_num_seqs=args.batch_size, enforce_eager=True, model_dtype=args.model_dtype,
         weight_quantization=args.weight_quantization, gpu_memory_utilization=0.9,
+        awq_dense_model=str(args.awq_dense_model.expanduser()) if args.awq_dense_model else None,
+        awq_dense_layers=tuple(args.awq_dense_layers),
         max_kv_cache_blocks=(args.token_budget + 255) // 256 + args.batch_size,
     )
     tokenizer = engine.tokenizer
@@ -107,6 +111,7 @@ def main():
                     "expected": LABELS[expected], "prediction": LABELS[selected], "correct": expected == selected,
                     "logits_abcd": scores, "model": str(args.model), "shots": args.shots,
                     "seed": args.seed, "model_dtype": args.model_dtype, "weight_quantization": args.weight_quantization,
+                    "awq_dense_layers": args.awq_dense_layers,
                 }), flush=True)
         finally:
             for state in states:

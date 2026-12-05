@@ -42,6 +42,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--eager", action="store_true")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.72)
+    parser.add_argument("--max-kv-cache-blocks", type=int)
+    parser.add_argument("--fp32-logits", action="store_true")
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8", "fp8", "int4"), default="auto")
     parser.add_argument("--workload", choices=("dialogue", "code", "json"))
     parser.add_argument("--constrained-json", action="store_true")
@@ -56,7 +59,8 @@ def main():
         str(args.model.expanduser()), draft_model=draft, num_speculative_tokens=args.speculative_tokens,
         adaptive_speculation=args.adaptive_speculation, speculation_method=args.speculation_method,
         enforce_eager=args.eager, max_model_len=2048, max_num_seqs=max_batch,
-        max_num_batched_tokens=1024, gpu_memory_utilization=0.72, kv_cache_dtype=args.kv_cache_dtype,
+        max_num_batched_tokens=1024, gpu_memory_utilization=args.gpu_memory_utilization,
+        max_kv_cache_blocks=args.max_kv_cache_blocks, kv_cache_dtype=args.kv_cache_dtype, fp32_logits=args.fp32_logits,
     )
     workloads = load_workloads(engine, args.dataset)
     schemas = {}
@@ -102,6 +106,7 @@ def main():
                     "constrained_json": args.constrained_json and kind == "json",
                     "mode": "eager" if args.eager else "cuda_graph",
                     "kv_cache_dtype": args.kv_cache_dtype,
+                    "fp32_logits": args.fp32_logits,
                 } | result, ensure_ascii=False), flush=True)
 
 

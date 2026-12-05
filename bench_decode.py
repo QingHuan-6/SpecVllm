@@ -79,6 +79,8 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
+    parser.add_argument("--awq-dense-model", type=Path)
+    parser.add_argument("--awq-dense-layers", nargs="+", type=int, default=[])
     parser.add_argument("--fp32-logits", action="store_true")
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4, 16])
     parser.add_argument("--context-lengths", nargs="+", type=int, default=[512, 2048, 8192],
@@ -127,6 +129,8 @@ def main():
         str(model),
         model_dtype=args.model_dtype,
         weight_quantization=args.weight_quantization,
+        awq_dense_model=str(args.awq_dense_model.expanduser()) if args.awq_dense_model else None,
+        awq_dense_layers=tuple(args.awq_dense_layers),
         fp32_logits=args.fp32_logits,
         enforce_eager=args.eager,
         max_model_len=max(args.context_lengths),
@@ -167,6 +171,7 @@ def main():
         "fp32_logits": config.fp32_logits,
         "weight_quantization": ("w8a8" if args.weight_quantization == "w8a8" else
                                 (getattr(config.hf_config, "quantization_config", None) or {}).get("quant_method")),
+        "awq_dense_layers": config.awq_dense_layers,
         "weight_mib": sum(weight_storages.values()) / 2**20,
         "startup_peak_mib": startup_peak_mib,
         "gpu_memory_utilization": args.gpu_memory_utilization,

@@ -13,7 +13,7 @@ from nanovllm.layers.sparse_kv import window_table
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import TreeContext, set_context, get_context, reset_context
-from nanovllm.utils.loader import load_model
+from nanovllm.utils.loader import load_mixed_awq, load_model
 
 
 # 把一批请求变成 GPU 能处理的张量，运行 Qwen3，并把采样到的 token 交回引擎。
@@ -53,8 +53,12 @@ class ModelRunner:
                 fp32_logits=config.fp32_logits,
                 fuse_qk_rope=config.fuse_qk_rope, fuse_kv_write=config.fuse_kv_write,
                 fuse_mlp_activation=config.fuse_mlp_activation,
+                awq_dense_layers=config.awq_dense_layers,
             )
-            load_model(self.model, config.model)
+            if config.awq_dense_layers:
+                load_mixed_awq(self.model, config.model, config.awq_dense_model, config.awq_dense_layers)
+            else:
+                load_model(self.model, config.model)
             self.sampler = Sampler()
             load_peak = torch.cuda.max_memory_allocated()
             # 先测预热时的显存峰值，再决定给 KV 池留多少显存。

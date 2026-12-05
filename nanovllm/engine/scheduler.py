@@ -16,7 +16,10 @@ class Scheduler:
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.policy = config.scheduling_policy
-        self.slo = SLOPolicy(config.ttft_slo_ms, config.tpot_slo_ms, self.block_size) if self.policy == "slo" else None
+        self.slo = None
+        if self.policy in ("slo", "slo_admit", "mixed"):
+            self.slo = SLOPolicy(config.ttft_slo_ms, config.tpot_slo_ms, self.block_size,
+                                 prefer_admission=self.policy == "slo_admit")
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
@@ -37,15 +40,26 @@ class Scheduler:
             prefer_prefill, budget = self.slo.choose(self.waiting, self.running, budget, perf_counter())
             self.waiting = deque(sorted(self.waiting, key=self.slo.waiting_deadline))
             self.running = deque(sorted(self.running, key=lambda seq: seq.last_output_time))
+        if self.policy == "mixed" and self.running and self.waiting:
+            decoding = self.schedule_decode()
+            slots = self.max_num_seqs - len(decoding)
+            available = min(self.max_num_batched_tokens - len(decoding), budget, 2 * self.block_size)
+            filling = self.schedule_prefill(available, max_sequences=slots) if slots > 0 and available > 0 else []
+            if filling:
+                # 两阶段在同一次 varlen 前向处理。decode 每条仍只输入一个当前位置的 token。
+                return decoding + filling, True
+            if decoding:
+                return decoding, False
         for is_prefill in (prefer_prefill, not prefer_prefill):
             scheduled = self.schedule_prefill(budget) if is_prefill else self.schedule_decode()
             if scheduled:
                 return scheduled, is_prefill
         raise RuntimeError("No request can advance with the available KV blocks")
 
-    def schedule_prefill(self, token_budget: int) -> list[Sequence]:
+    def schedule_prefill(self, token_budget: int, max_sequences: int | None = None) -> list[Sequence]:
         scheduled_seqs = []
         num_batched_tokens = 0
+        limit = self.max_num_seqs if max_sequences is None else max_sequences
         reserved_blocks = 0
         if self.slo is not None:
             # 给临近块边界的运行请求留下一页，避免新 prefill 耗尽后一轮解码所需的 KV。
@@ -55,7 +69,7 @@ class Scheduler:
                     reserved_blocks += 1
 
         # 优先做 prefill。先计算已有输入的 K/V，处理到序列末尾时才能提交它的下一个 token。
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        while self.waiting and len(scheduled_seqs) < limit:
             seq = self.waiting[0]
             remaining = token_budget - num_batched_tokens
             if remaining == 0:

@@ -158,9 +158,10 @@ class Qwen3DecoderLayer(nn.Module):
         config: Qwen3Config,
         *, w8a8: bool = False, fuse_qk_rope: bool = False, fuse_kv_write: bool = False,
         fuse_mlp_activation: bool = False,
+        use_awq: bool = True,
     ) -> None:
         super().__init__()
-        awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None))
+        awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None)) if use_awq else None
         self.self_attn = Qwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -209,11 +210,15 @@ class Qwen3Model(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
+        *, awq_dense_layers: tuple[int, ...] = (),
         **layer_options,
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, **layer_options) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([
+            Qwen3DecoderLayer(config, use_awq=index not in awq_dense_layers, **layer_options)
+            for index in range(config.num_hidden_layers)
+        ])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(

@@ -6,6 +6,7 @@ import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from nanovllm.layers.quantized_kv import paged_attention, read_quantized, store_quantized
+from nanovllm.layers.sparse_kv import quest_pages, summarize_pages
 from nanovllm.utils.context import get_context
 
 
@@ -62,6 +63,8 @@ class Attention(nn.Module):
         self.k_cache = self.v_cache = torch.tensor([])
         self.k_scale = self.v_scale = None
         self.cache_format = "auto"
+        self.quest_budget = None
+        self.page_minima = self.page_maxima = None
 
     def write_cache(self, k: torch.Tensor, v: torch.Tensor, slots: torch.Tensor):
         if self.cache_format == "auto":
@@ -75,7 +78,7 @@ class Attention(nn.Module):
             read_quantized(self.v_cache, self.v_scale, slots, self.cache_format, dtype),
         )
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, cache_written: bool = False):
         # Q 像查询，K 用来计算匹配程度，V 是按匹配权重汇总的内容。这里缓存 K/V 供后续 token 使用。
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
@@ -96,7 +99,12 @@ class Attention(nn.Module):
             tree.updates.append((k, v, self.write_cache))
             return result.squeeze(0).transpose(0, 1)
         if k_cache.numel() and v_cache.numel():
-            self.write_cache(k, v, context.slot_mapping)
+            if not cache_written:
+                self.write_cache(k, v, context.slot_mapping)
+            if self.quest_budget is not None:
+                end_slots = context.completed_page_slots if context.is_prefill else context.slot_mapping
+                if end_slots is not None:
+                    summarize_pages(k_cache, end_slots, self.page_minima, self.page_maxima)
         # prefill 可同时计算多个新位置的注意力。已有历史时通过块表读取缓存，否则直接用本轮的 K/V。
         if context.is_prefill:
             block_tables = context.block_tables
@@ -116,7 +124,11 @@ class Attention(nn.Module):
                                 self.scale, self.cache_format)
         else:    # decode
             query = q.reshape(-1, context.decode_query_len, q.size(-2), q.size(-1))
+            tables, lengths = context.block_tables, context.context_lens
+            if self.quest_budget is not None:
+                tables, lengths = quest_pages(q, tables, lengths, self.page_minima, self.page_maxima,
+                                              k_cache.shape[1], self.quest_budget)
             o = flash_attn_with_kvcache(query, k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables,
+                                        cache_seqlens=lengths, block_table=tables,
                                         softmax_scale=self.scale, causal=True).reshape_as(q)
         return o

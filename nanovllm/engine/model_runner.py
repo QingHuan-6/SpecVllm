@@ -9,6 +9,7 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.speculative_tree import TokenTree
 from nanovllm.engine.structured import mask_logits
 from nanovllm.layers.quantized_kv import KV_STORAGE_DTYPES, storage_width
+from nanovllm.layers.sparse_kv import window_table
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import TreeContext, set_context, get_context, reset_context
@@ -47,7 +48,12 @@ class ModelRunner:
         try:
             torch.set_default_dtype(hf_config.dtype)
             torch.set_default_device("cuda")
-            self.model = Qwen3ForCausalLM(hf_config, w8a8=config.weight_quantization == "w8a8")
+            self.model = Qwen3ForCausalLM(
+                hf_config, w8a8=config.weight_quantization == "w8a8",
+                fp32_logits=config.fp32_logits,
+                fuse_qk_rope=config.fuse_qk_rope, fuse_kv_write=config.fuse_kv_write,
+                fuse_mlp_activation=config.fuse_mlp_activation,
+            )
             load_model(self.model, config.model)
             self.sampler = Sampler()
             load_peak = torch.cuda.max_memory_allocated()
@@ -153,7 +159,10 @@ class ModelRunner:
         payload_bytes = storage_width(head_dim, cache_format) * cache_dtype.itemsize
         if cache_format != "auto":
             payload_bytes += torch.float32.itemsize
-        return 2 * hf_config.num_hidden_layers * block_size * num_kv_heads * payload_bytes
+        block_bytes = 2 * hf_config.num_hidden_layers * block_size * num_kv_heads * payload_bytes
+        if self.config.kv_sparse_mode == "quest":
+            block_bytes += 2 * hf_config.num_hidden_layers * num_kv_heads * head_dim * cache_dtype.itemsize
+        return block_bytes
 
     def kv_budget(self, workspace: int):
         free, total = torch.cuda.mem_get_info()
@@ -185,6 +194,9 @@ class ModelRunner:
             *shape, storage_width(head_dim, cache_format), dtype=cache_dtype, device="cuda",
         )
         self.kv_scales = torch.empty(*shape, dtype=torch.float32, device="cuda") if cache_format != "auto" else None
+        if config.kv_sparse_mode == "quest":
+            self.kv_bounds = torch.empty(2, hf_config.num_hidden_layers, num_blocks, kv_heads, head_dim,
+                                         dtype=cache_dtype, device="cuda")
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -194,12 +206,17 @@ class ModelRunner:
                 if self.kv_scales is not None:
                     module.k_scale = self.kv_scales[0, layer_id]
                     module.v_scale = self.kv_scales[1, layer_id]
+                if config.kv_sparse_mode == "quest":
+                    module.page_minima = self.kv_bounds[0, layer_id]
+                    module.page_maxima = self.kv_bounds[1, layer_id]
+                    module.quest_budget = config.kv_sparse_pages
                 layer_id += 1
 
-    def prepare_block_tables(self, seqs: list[Sequence]):
+    def prepare_block_tables(self, seqs: list[Sequence], selected_tables=None):
         # 每条请求的块表长度不同，用 -1 补齐成矩阵，供 GPU 按请求查找物理块。
-        max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
+        tables = selected_tables if selected_tables is not None else [seq.block_table for seq in seqs]
+        max_len = max(map(len, tables))
+        block_tables = [table + [-1] * (max_len - len(table)) for table in tables]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
@@ -225,6 +242,7 @@ class ModelRunner:
         slot_mapping = []
         block_tables = None
         cache_read_slots = None
+        completed_page_slots = None
         for seq in seqs:
             # Q 只来自这一步的新 token。K/V 还要覆盖前面已经写入缓存的 token。
             start = seq.num_cached_tokens
@@ -253,6 +271,10 @@ class ModelRunner:
                     for slot in self.cache_slots(seq, 0, seq.num_cached_tokens + seq.num_scheduled_tokens)
                 ]
                 cache_read_slots = torch.tensor(read_slots, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        if self.config.kv_sparse_mode == "quest":
+            completed = [slot for slot in slot_mapping if slot % self.block_size == self.block_size - 1]
+            if completed:
+                completed_page_slots = torch.tensor(completed, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -260,7 +282,8 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         # 把这一步的索引交给 Context，所有 attention 层都会读取同一份索引。
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping,
-                    block_tables=block_tables, cache_read_slots=cache_read_slots)
+                    block_tables=block_tables, cache_read_slots=cache_read_slots,
+                    completed_page_slots=completed_page_slots)
         return input_ids, positions
 
     # 普通解码输入最后一个 token。验证批次按相同长度输入最后一个 token 和候选序列。
@@ -269,11 +292,17 @@ class ModelRunner:
         positions = []
         slot_mapping = []
         context_lens = []
+        tables = [] if self.config.kv_sparse_mode == "window" else None
         for seq in seqs:
             start = len(seq) - query_len
             input_ids.extend([seq.last_token] if query_len == 1 else seq[start:])
             positions.extend(range(start, len(seq)))
-            context_lens.append(len(seq))
+            length = len(seq)
+            if tables is not None:
+                table = window_table(seq.block_table, self.config.kv_sparse_pages)
+                tables.append(table)
+                length -= (len(seq.block_table) - len(table)) * self.block_size
+            context_lens.append(length)
             # 绝对位置用于 RoPE，slot_mapping 用于写显存，二者在分页布局下通常不同。
             for position in range(start, len(seq)):
                 logical_block, offset = divmod(position, self.block_size)
@@ -282,7 +311,7 @@ class ModelRunner:
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(seqs)
+        block_tables = self.prepare_block_tables(seqs, tables)
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables,
                     decode_query_len=query_len)
         return input_ids, positions
@@ -444,11 +473,12 @@ class ModelRunner:
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+        slot_mapping = torch.full((max_bs,), -1, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size, dtype=hf_config.dtype)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        candidates = [1, 2, 4, 8] + list(range(16, max_bs, 16))
+        self.graph_bs = [size for size in candidates if size < max_bs] + [max_bs]
         self.graphs = {}
         self.graph_pool = None
 

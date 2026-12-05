@@ -16,6 +16,7 @@ class Config:
     max_model_len: int = 4096
     model_dtype: str = "auto"
     weight_quantization: str = "auto"
+    fp32_logits: bool = False
     yarn_factor: float | None = None
     yarn_original_positions: int = 32768
     # KV 缓存池按 GPU 总显存预算估算，还要扣掉模型和运行时占用。
@@ -27,7 +28,12 @@ class Config:
     # KV 池按固定大小的块分配。实际块数由 ModelRunner 启动时算出。
     kvcache_block_size: int = 256
     kv_cache_dtype: str = "auto"
+    kv_sparse_mode: str = "none"
+    kv_sparse_pages: int = 16
     max_kv_cache_blocks: int | None = None
+    fuse_qk_rope: bool = False
+    fuse_kv_write: bool = False
+    fuse_mlp_activation: bool = False
     num_kvcache_blocks: int = -1
     draft_model: str | None = None
     num_speculative_tokens: int = 0
@@ -42,8 +48,18 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         if self.kv_cache_dtype not in ("auto", "int8", "fp8", "int4"):
             raise ValueError("kv_cache_dtype must be auto, int8, fp8 or int4")
+        if self.kv_sparse_mode not in ("none", "window", "quest") or self.kv_sparse_pages < 2:
+            raise ValueError("KV sparsity requires none, window or quest and a page budget of at least two")
+        if self.kv_sparse_mode != "none" and self.num_speculative_tokens:
+            raise ValueError("KV sparsity currently supports autoregressive decoding")
+        if self.kv_sparse_mode == "quest" and self.kv_cache_dtype != "auto":
+            raise ValueError("Quest page summaries currently require an uncompressed KV cache")
+        if self.kv_sparse_mode == "quest" and self.kvcache_block_size & (self.kvcache_block_size - 1):
+            raise ValueError("Quest page size must be a power of two")
         if self.max_kv_cache_blocks is not None and self.max_kv_cache_blocks < 1:
             raise ValueError("max_kv_cache_blocks must be positive")
+        if self.fuse_kv_write and (not self.fuse_qk_rope or self.kv_cache_dtype != "auto"):
+            raise ValueError("Fused KV writes require QK/RoPE fusion and an uncompressed cache")
         assert 1 <= self.tensor_parallel_size <= 8
         if self.num_speculative_tokens < 0:
             raise ValueError("num_speculative_tokens must be nonnegative")

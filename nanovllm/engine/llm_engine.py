@@ -30,6 +30,7 @@ class LLMEngine:
                 max_num_seqs=config.max_num_seqs, max_model_len=config.max_model_len,
                 enforce_eager=config.enforce_eager, kvcache_block_size=config.kvcache_block_size,
                 yarn_factor=config.yarn_factor, yarn_original_positions=config.yarn_original_positions,
+                fp32_logits=config.fp32_logits,
             )
             draft_tokenizer = AutoTokenizer.from_pretrained(draft_config.model, use_fast=True)
             if (draft_config.hf_config.vocab_size != config.hf_config.vocab_size
@@ -72,13 +73,14 @@ class LLMEngine:
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
-        if self.speculative_decoder is not None and (
-                not prompt or sampling_params.max_tokens < 1
-                or len(prompt) + sampling_params.max_tokens > self.model_runner.config.max_model_len):
-            raise ValueError("Speculative requests require a nonempty prompt and a generation budget within max_model_len")
+        config = self.model_runner.config
+        requested_tokens = len(prompt) + sampling_params.max_tokens
+        if not prompt or sampling_params.max_tokens < 1 or requested_tokens > config.max_model_len:
+            raise ValueError("Requests require a nonempty prompt and a generation budget within max_model_len")
+        if requested_tokens - 1 > config.num_kvcache_blocks * config.kvcache_block_size:
+            raise ValueError("The request generation budget exceeds the KV cache capacity")
         seq = Sequence(prompt, sampling_params)
         if sampling_params.json_schema is not None:
-            config = self.model_runner.config
             if config.tensor_parallel_size != 1:
                 raise ValueError("JSON Schema decoding requires tensor_parallel_size=1")
             if self.grammar_backend is None:

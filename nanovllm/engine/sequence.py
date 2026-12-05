@@ -32,6 +32,7 @@ class Sequence:
         # cached 是已经写入各层 K/V 的 token 数，scheduled 是本轮准备计算的 token 数。
         # 新采样的 token 先加入序列，下一轮送入模型才会写入它的 K/V。
         self.num_cached_tokens = 0
+        self.recompute_until = 0
         self.num_scheduled_tokens = 0
         self.is_prefill = True
         # block_table 按顺序存每个逻辑块对应的物理块号，例如 [6, 2] 表示先查 6 号块，再查 2 号块。

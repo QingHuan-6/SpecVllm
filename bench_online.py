@@ -136,10 +136,14 @@ def main():
     for rate in args.request_rate:
         torch.manual_seed(args.seed)
         trace = make_trace(workloads, args.request_count, rate, args.seed, args.long_input_tokens)
+        preempted = engine.scheduler.preemptions
+        recomputed = engine.scheduler.recomputed_tokens
         elapsed = replay(engine, trace, params)
         print(json.dumps({
             "scheduling_policy": args.policy, "request_rate": rate, "seed": args.seed,
             "ttft_slo_ms": args.ttft_ms, "tpot_slo_ms": args.tpot_ms,
+            "preemptions": engine.scheduler.preemptions - preempted,
+            "recomputed_tokens": engine.scheduler.recomputed_tokens - recomputed,
             "speculative_tokens": args.speculative_tokens, "adaptive_speculation": args.adaptive_speculation,
             "speculation_method": args.speculation_method,
         } | report(trace, elapsed, args.ttft_ms, args.tpot_ms)), flush=True)

@@ -5,11 +5,13 @@ from transformers import Qwen3Config
 
 from nanovllm.layers.activation import SiluAndMul
 from nanovllm.layers.attention import Attention
+from nanovllm.layers.fused import qk_norm_rope, silu_and_mul
 from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from nanovllm.layers.quantized_linear import AWQConfig
 from nanovllm.layers.rotary_embedding import YarnScaling, get_rope
 from nanovllm.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
+from nanovllm.utils.context import get_context
 
 
 # Qwen3 的注意力子层，负责生成 Q/K/V、加入位置编码，再调用 attention 内核。
@@ -28,6 +30,8 @@ class Qwen3Attention(nn.Module):
         rope_scaling: dict | None = None,
         awq: AWQConfig | None = None,
         w8a8: bool = False,
+        fuse_qk_rope: bool = False,
+        fuse_kv_write: bool = False,
     ) -> None:
         super().__init__()
         tp_size = dist.get_world_size()
@@ -42,6 +46,8 @@ class Qwen3Attention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim ** -0.5
         self.qkv_bias = qkv_bias
+        self.fuse_qk_rope = fuse_qk_rope and not qkv_bias and (self.head_dim & (self.head_dim - 1)) == 0
+        self.fuse_kv_write = fuse_kv_write
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -89,12 +95,19 @@ class Qwen3Attention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        if not self.qkv_bias:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
+        cache = None
         # Q/K 的相对匹配受位置影响。attention 层同时处理缓存写入和历史读取。
-        q, k = self.rotary_emb(positions, q, k)
-        o = self.attn(q, k, v)
+        if self.fuse_qk_rope:
+            context = get_context()
+            if self.fuse_kv_write and context.tree is None and self.attn.k_cache.numel():
+                cache = (self.attn.k_cache, self.attn.v_cache, context.slot_mapping)
+            q, k = qk_norm_rope(q, k, v, self.q_norm.weight, self.k_norm.weight, positions,
+                               self.rotary_emb.cos_sin_cache, self.q_norm.eps, cache)
+        else:
+            if not self.qkv_bias:
+                q, k = self.q_norm(q), self.k_norm(k)
+            q, k = self.rotary_emb(positions, q, k)
+        o = self.attn(q, k, v, cache_written=cache is not None)
         # 把各查询头的结果拼回一个特征向量，再投影回模型的隐藏维度。
         output = self.o_proj(o.flatten(1, -1))
         return output
@@ -110,6 +123,7 @@ class Qwen3MLP(nn.Module):
         hidden_act: str,
         awq: AWQConfig | None = None,
         w8a8: bool = False,
+        fuse_activation: bool = False,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -127,7 +141,7 @@ class Qwen3MLP(nn.Module):
             w8a8=w8a8,
         )
         assert hidden_act == "silu"
-        self.act_fn = SiluAndMul()
+        self.act_fn = silu_and_mul if fuse_activation else SiluAndMul()
 
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
@@ -142,7 +156,8 @@ class Qwen3DecoderLayer(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
-        *, w8a8: bool = False,
+        *, w8a8: bool = False, fuse_qk_rope: bool = False, fuse_kv_write: bool = False,
+        fuse_mlp_activation: bool = False,
     ) -> None:
         super().__init__()
         awq = AWQConfig.from_checkpoint(getattr(config, "quantization_config", None))
@@ -158,6 +173,8 @@ class Qwen3DecoderLayer(nn.Module):
             rope_scaling=getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None),
             awq=awq,
             w8a8=w8a8,
+            fuse_qk_rope=fuse_qk_rope,
+            fuse_kv_write=fuse_kv_write,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
@@ -165,6 +182,7 @@ class Qwen3DecoderLayer(nn.Module):
             hidden_act=config.hidden_act,
             awq=awq,
             w8a8=w8a8,
+            fuse_activation=fuse_mlp_activation,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -191,11 +209,11 @@ class Qwen3Model(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
-        *, w8a8: bool = False,
+        **layer_options,
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, w8a8=w8a8) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, **layer_options) for _ in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -225,11 +243,12 @@ class Qwen3ForCausalLM(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
-        *, w8a8: bool = False,
+        *, fp32_logits: bool = False,
+        **layer_options,
     ) -> None:
         super().__init__()
-        self.model = Qwen3Model(config, w8a8=w8a8)
-        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        self.model = Qwen3Model(config, **layer_options)
+        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size, fp32_logits=fp32_logits)
         # 模型配置允许时，输入的词表查表和输出的词表投影共享同一份权重。
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data

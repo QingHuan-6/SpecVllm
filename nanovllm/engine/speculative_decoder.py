@@ -6,7 +6,7 @@ import torch
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.draft_policy import AdaptiveDraftPolicy
 from nanovllm.engine.model_runner import ModelRunner
-from nanovllm.engine.ngram import lookup_ngram, lookup_ngram_paths
+from nanovllm.engine.ngram import NGramIndex
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.speculative import SpeculativeSample, verify_greedy, verify_sample
@@ -63,6 +63,7 @@ class SpeculativeDecoder:
             config = draft_runner.config
             self.blocks = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.states: dict[int, Sequence] = {}
+        self.ngram_indexes: dict[int, NGramIndex] = {}
         self.stats = SpeculationStats()
         self.policy = AdaptiveDraftPolicy(num_speculative_tokens) if adaptive else None
 
@@ -76,6 +77,14 @@ class SpeculativeDecoder:
         active = {seq.seq_id for seq in scheduler.running}
         for seq_id in self.states.keys() - active:
             self.release(seq_id)
+        for seq_id in self.ngram_indexes.keys() - active:
+            del self.ngram_indexes[seq_id]
+
+    def ngram_paths(self, seq, num_draft, max_paths):
+        index = self.ngram_indexes.get(seq.seq_id)
+        if index is None:
+            index = self.ngram_indexes[seq.seq_id] = NGramIndex()
+        return index.lookup(seq.token_ids, num_draft, max_paths)
 
     def reserve_draft(self, seq: Sequence, num_draft: int) -> Sequence | None:
         state = self.states.get(seq.seq_id)
@@ -188,12 +197,13 @@ class SpeculativeDecoder:
                 ngram_tokens = []
                 tree = None
                 if self.tree_verification and num_draft:
-                    paths = lookup_ngram_paths(seq.token_ids, num_draft, max_paths=4)
+                    paths = self.ngram_paths(seq, num_draft, max_paths=4)
                     paths = [conforming_prefix(seq.grammar, path) for path in paths]
                     tree = TokenTree.build(seq.last_token, paths, max_nodes=33)
                     num_draft = max(tree.depths)
                 elif self.draft_runner is None and num_draft:
-                    ngram_tokens = conforming_prefix(seq.grammar, lookup_ngram(seq.token_ids, num_draft))
+                    paths = self.ngram_paths(seq, num_draft, max_paths=1)
+                    ngram_tokens = conforming_prefix(seq.grammar, paths[0] if paths else [])
                     num_draft = len(ngram_tokens)
                 if num_draft > 0 and scheduler.block_manager.reserve(seq, len(seq) + num_draft):
                     reserved.append(seq)

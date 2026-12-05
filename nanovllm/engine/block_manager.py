@@ -60,7 +60,7 @@ class BlockManager:
         # 无引用的块可以重新使用。旧 K/V 和哈希暂时保留，覆盖前还可能命中前缀缓存。
         self.free_block_ids.append(block_id)
 
-    def can_allocate(self, seq: Sequence) -> int:
+    def can_allocate(self, seq: Sequence, reserve_blocks: int = 0) -> int:
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
@@ -75,9 +75,12 @@ class BlockManager:
             # 已经在用的块可以共享，不消耗空闲块。空闲但命中的块也要占用空闲名额。
             if block_id in self.used_block_ids:
                 num_new_blocks -= 1
-        if len(self.free_block_ids) < num_new_blocks:
+        if max(0, len(self.free_block_ids) - reserve_blocks) < num_new_blocks:
             return -1
         return num_cached_blocks
+
+    def releasable_blocks(self, seq: Sequence) -> int:
+        return sum(self.blocks[block_id].ref_count == 1 for block_id in seq.block_table)
 
     def allocate(self, seq: Sequence, num_cached_blocks: int):
         assert not seq.block_table

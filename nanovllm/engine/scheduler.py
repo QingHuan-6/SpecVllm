@@ -20,6 +20,8 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.preemptions = 0
+        self.recomputed_tokens = 0
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -44,6 +46,13 @@ class Scheduler:
     def schedule_prefill(self, token_budget: int) -> list[Sequence]:
         scheduled_seqs = []
         num_batched_tokens = 0
+        reserved_blocks = 0
+        if self.slo is not None:
+            # 给临近块边界的运行请求留下一页，避免新 prefill 耗尽后一轮解码所需的 KV。
+            for seq in self.running:
+                until_append = (1 - len(seq)) % self.block_size
+                if until_append <= 8 and until_append < seq.max_tokens - seq.num_completion_tokens:
+                    reserved_blocks += 1
 
         # 优先做 prefill。先计算已有输入的 K/V，处理到序列末尾时才能提交它的下一个 token。
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
@@ -53,7 +62,7 @@ class Scheduler:
                 break
             # 没有块表是首次分配或抢占后的重建。有块表则从上次处理完的 token 位置接着算。
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
+                num_cached_blocks = self.block_manager.can_allocate(seq, reserved_blocks)
                 if num_cached_blocks == -1:
                     break
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
@@ -82,7 +91,7 @@ class Scheduler:
             # 跨块时如果没有空闲块，从运行队列尾部抢占请求，回收它持有的缓存块。
             while not self.block_manager.can_append(seq):
                 if self.running:
-                    self.preempt(self.running.pop())
+                    self.preempt(self.choose_preemption())
                 else:
                     self.preempt(seq)
                     break
@@ -96,8 +105,20 @@ class Scheduler:
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs
 
+    def choose_preemption(self) -> Sequence:
+        if self.slo is None:
+            return self.running.pop()
+        # 优先回收能腾出物理页、重算代价低且输出截止时间较宽松的请求。
+        victim = max(self.running, key=lambda seq: (
+            self.block_manager.releasable_blocks(seq) / max(1, seq.num_cached_tokens), seq.last_output_time,
+        ))
+        self.running.remove(victim)
+        return victim
+
     # 抢占保留 token 列表并把请求放回等待队列，后面恢复时可复用仍命中的前缀块。
     def preempt(self, seq: Sequence):
+        self.preemptions += 1
+        seq.recompute_until = max(seq.recompute_until, seq.num_cached_tokens)
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
@@ -107,6 +128,9 @@ class Scheduler:
         for seq, token_id in zip(seqs, token_ids):
             # 先登记本轮刚写满的缓存块，再推进序列的缓存长度。
             self.block_manager.hash_blocks(seq)
+            if is_prefill:
+                end = seq.num_cached_tokens + seq.num_scheduled_tokens
+                self.recomputed_tokens += max(0, min(end, seq.recompute_until) - seq.num_cached_tokens)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
             # 如果只处理了 prefill 的中间一段，模型虽然给了采样结果，但这里先跳过。

@@ -79,6 +79,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="已下载的本地模型目录")
     parser.add_argument("--model-dtype", choices=("auto", "bfloat16", "float16"), default="auto")
     parser.add_argument("--weight-quantization", choices=("auto", "w8a8"), default="auto")
+    parser.add_argument("--fp32-logits", action="store_true")
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4, 16])
     parser.add_argument("--context-lengths", nargs="+", type=int, default=[512, 2048, 8192],
                         help="输入和输出合计的 token 数")
@@ -93,6 +94,11 @@ def main():
     parser.add_argument("--eager", action="store_true", help="关闭 CUDA Graph")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8", "fp8", "int4"), default="auto")
+    parser.add_argument("--kv-sparse-mode", choices=("none", "window", "quest"), default="none")
+    parser.add_argument("--kv-sparse-pages", type=int, default=16)
+    parser.add_argument("--fuse-qk-rope", action="store_true")
+    parser.add_argument("--fuse-kv-write", action="store_true")
+    parser.add_argument("--fuse-mlp-activation", action="store_true")
     parser.add_argument("--max-kv-cache-blocks", type=int)
     parser.add_argument("--yarn-factor", type=float)
     parser.add_argument("--max-num-batched-tokens", type=int, default=2048)
@@ -121,12 +127,17 @@ def main():
         str(model),
         model_dtype=args.model_dtype,
         weight_quantization=args.weight_quantization,
+        fp32_logits=args.fp32_logits,
         enforce_eager=args.eager,
         max_model_len=max(args.context_lengths),
         max_num_seqs=max_batch,
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
         kv_cache_dtype=args.kv_cache_dtype,
+        kv_sparse_mode=args.kv_sparse_mode,
+        kv_sparse_pages=args.kv_sparse_pages,
+        fuse_qk_rope=args.fuse_qk_rope, fuse_kv_write=args.fuse_kv_write,
+        fuse_mlp_activation=args.fuse_mlp_activation,
         max_kv_cache_blocks=args.max_kv_cache_blocks,
         yarn_factor=args.yarn_factor,
         draft_model=str(draft) if draft is not None else None,
@@ -153,12 +164,18 @@ def main():
         "cuda": torch.version.cuda,
         "mode": "eager" if args.eager else "cuda_graph",
         "weight_dtype": str(config.hf_config.dtype),
+        "fp32_logits": config.fp32_logits,
         "weight_quantization": ("w8a8" if args.weight_quantization == "w8a8" else
                                 (getattr(config.hf_config, "quantization_config", None) or {}).get("quant_method")),
         "weight_mib": sum(weight_storages.values()) / 2**20,
         "startup_peak_mib": startup_peak_mib,
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "kv_cache_dtype": config.kv_cache_dtype,
+        "kv_sparse_mode": config.kv_sparse_mode,
+        "kv_sparse_pages": config.kv_sparse_pages if config.kv_sparse_mode != "none" else None,
+        "fuse_qk_rope": config.fuse_qk_rope,
+        "fuse_kv_write": config.fuse_kv_write,
+        "fuse_mlp_activation": config.fuse_mlp_activation,
         "yarn_factor": config.yarn_factor,
         "kv_allocated_blocks": config.num_kvcache_blocks,
         "kv_block_bytes": engine.model_runner.kv_block_bytes(),

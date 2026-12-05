@@ -52,9 +52,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         num_embeddings: int,
         embedding_dim: int,
         bias: bool = False,
+        fp32_logits: bool = False,
     ):
         assert not bias
         super().__init__(num_embeddings, embedding_dim)
+        self.fp32_logits = fp32_logits
 
     def forward(self, x: torch.Tensor, *, all_positions: bool = False):
         context = get_context()
@@ -62,7 +64,10 @@ class ParallelLMHead(VocabParallelEmbedding):
             # prefill 批次含多个位置，原版只取每条请求当前片段最后一行，用它预测下一个 token。
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = F.linear(x, self.weight)
+        if self.fp32_logits and x.dtype in (torch.float16, torch.bfloat16):
+            logits = torch.mm(x, self.weight.T, out_dtype=torch.float32)
+        else:
+            logits = F.linear(x, self.weight)
         if self.tp_size > 1:
             # 词表分数按 GPU 切分，集中到 rank 0 后按词表顺序拼回完整分数。
             all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None

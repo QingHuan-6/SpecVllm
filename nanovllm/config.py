@@ -30,6 +30,7 @@ class Config:
     # KV 池按固定大小的块分配。实际块数由 ModelRunner 启动时算出。
     kvcache_block_size: int = 256
     kv_cache_dtype: str = "auto"
+    kv_attention_splits: int = 4
     kv_sparse_mode: str = "none"
     kv_sparse_pages: int = 16
     max_kv_cache_blocks: int | None = None
@@ -51,6 +52,8 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         if self.kv_cache_dtype not in ("auto", "int8", "fp8", "int4"):
             raise ValueError("kv_cache_dtype must be auto, int8, fp8 or int4")
+        if self.kv_attention_splits not in (1, 2, 4, 8, 16, 32):
+            raise ValueError("kv_attention_splits must be a power of two from 1 to 32")
         if self.kv_sparse_mode not in ("none", "window", "quest") or self.kv_sparse_pages < 2:
             raise ValueError("KV sparsity requires none, window or quest and a page budget of at least two")
         if self.kv_sparse_mode != "none" and self.num_speculative_tokens:
@@ -79,9 +82,9 @@ class Config:
             or self.speculation_method != "draft_model"
         ):
             raise ValueError("Draft W8A8 requires an active neural draft model")
-        if self.scheduling_policy not in ("prefill", "decode", "slo", "slo_admit", "mixed"):
-            raise ValueError("scheduling_policy must be prefill, decode, slo, slo_admit or mixed")
-        if self.scheduling_policy == "mixed" and (self.tensor_parallel_size != 1 or self.kv_sparse_mode != "none"):
+        if self.scheduling_policy not in ("prefill", "decode", "slo", "slo_admit", "mixed", "mixed_short"):
+            raise ValueError("scheduling_policy must be prefill, decode, slo, slo_admit, mixed or mixed_short")
+        if self.scheduling_policy in ("mixed", "mixed_short") and (self.tensor_parallel_size != 1 or self.kv_sparse_mode != "none"):
             raise ValueError("Mixed batches require one GPU and dense attention")
         if not (self.ttft_slo_ms > 0 and self.tpot_slo_ms > 0):
             raise ValueError("TTFT and TPOT budgets must be positive")

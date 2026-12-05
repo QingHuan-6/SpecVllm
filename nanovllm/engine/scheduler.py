@@ -17,7 +17,7 @@ class Scheduler:
         self.block_size = config.kvcache_block_size
         self.policy = config.scheduling_policy
         self.slo = None
-        if self.policy in ("slo", "slo_admit", "mixed"):
+        if self.policy in ("slo", "slo_admit", "mixed", "mixed_short"):
             self.slo = SLOPolicy(config.ttft_slo_ms, config.tpot_slo_ms, self.block_size,
                                  prefer_admission=self.policy == "slo_admit")
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
@@ -25,6 +25,7 @@ class Scheduler:
         self.running: deque[Sequence] = deque()
         self.preemptions = 0
         self.recomputed_tokens = 0
+        self.mixed_prefill_turns = 0
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -37,22 +38,30 @@ class Scheduler:
         prefer_prefill = self.policy == "prefill"
         budget = self.max_num_batched_tokens
         if self.slo is not None:
-            prefer_prefill, budget = self.slo.choose(self.waiting, self.running, budget, perf_counter())
-            self.waiting = deque(sorted(self.waiting, key=self.slo.waiting_deadline))
+            now = perf_counter()
+            prefer_prefill, budget = self.slo.choose(self.waiting, self.running, budget, now)
+            if self.policy == "mixed_short" and self.mixed_prefill_turns % 8 != 7:
+                self.waiting = deque(sorted(self.waiting, key=lambda seq: self.slo.short_prefill_priority(seq, now)))
+            else:
+                self.waiting = deque(sorted(self.waiting, key=self.slo.waiting_deadline))
             self.running = deque(sorted(self.running, key=lambda seq: seq.last_output_time))
-        if self.policy == "mixed" and self.running and self.waiting:
+        if self.policy in ("mixed", "mixed_short") and self.running and self.waiting:
             decoding = self.schedule_decode()
             slots = self.max_num_seqs - len(decoding)
             available = min(self.max_num_batched_tokens - len(decoding), budget, 2 * self.block_size)
             filling = self.schedule_prefill(available, max_sequences=slots) if slots > 0 and available > 0 else []
             if filling:
                 # 两阶段在同一次 varlen 前向处理。decode 每条仍只输入一个当前位置的 token。
+                if self.policy == "mixed_short":
+                    self.mixed_prefill_turns += 1
                 return decoding + filling, True
             if decoding:
                 return decoding, False
         for is_prefill in (prefer_prefill, not prefer_prefill):
             scheduled = self.schedule_prefill(budget) if is_prefill else self.schedule_decode()
             if scheduled:
+                if is_prefill and self.policy == "mixed_short":
+                    self.mixed_prefill_turns += 1
                 return scheduled, is_prefill
         raise RuntimeError("No request can advance with the available KV blocks")
 

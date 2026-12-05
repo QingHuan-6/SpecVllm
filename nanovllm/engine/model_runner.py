@@ -207,6 +207,7 @@ class ModelRunner:
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
                 module.cache_format = cache_format
+                module.kv_attention_splits = config.kv_attention_splits
                 if self.kv_scales is not None:
                     module.k_scale = self.kv_scales[0, layer_id]
                     module.v_scale = self.kv_scales[1, layer_id]

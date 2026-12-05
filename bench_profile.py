@@ -119,7 +119,8 @@ def summarize_trace(trace_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--trace", type=Path, required=True)
+    parser.add_argument("--trace", type=Path)
+    parser.add_argument("--hardware-range", action="store_true", help="只开启一次 Nsight Compute 可采集的 decode")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--input-tokens", type=int, default=2048)
     parser.add_argument("--steps", type=int, default=16)
@@ -128,7 +129,9 @@ def main():
     parser.add_argument("--fuse-kv-write", action="store_true")
     parser.add_argument("--fuse-mlp-activation", action="store_true")
     args = parser.parse_args()
-    ceilings = measured_ceilings()
+    if args.trace is None and not args.hardware_range:
+        parser.error("Provide --trace for PyTorch profiling or --hardware-range for Nsight Compute")
+    ceilings = None if args.hardware_range else measured_ceilings()
     torch.cuda.empty_cache()
     engine = LLM(str(args.model.expanduser()), enforce_eager=args.eager, max_num_seqs=args.batch_size,
                  max_model_len=args.input_tokens + 2 * args.steps + 16, max_num_batched_tokens=2048,
@@ -141,6 +144,11 @@ def main():
     while any(seq.num_completion_tokens == 0 for seq in engine.scheduler.running) or engine.scheduler.waiting:
         engine.step()
     decode_samples(engine, 3)
+    if args.hardware_range:
+        with torch.cuda.profiler.profile():
+            engine.step()
+            torch.cuda.synchronize()
+        return
     measurements = decode_samples(engine, args.steps)
 
     def annotate(target, method, label):

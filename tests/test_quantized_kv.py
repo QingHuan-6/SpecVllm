@@ -24,10 +24,6 @@ class QuantizedKVTest(unittest.TestCase):
                 key_scale = torch.empty(shape[:-1], device="cuda")
                 value_scale = torch.empty_like(key_scale)
                 store_quantized(k, v, key_cache, value_cache, key_scale, value_scale, slots, cache_format)
-                actual = paged_attention(
-                    q, key_cache, value_cache, key_scale, value_scale, block_table,
-                    cache_lengths, query_len=2, scale=dim ** -0.5, cache_format=cache_format,
-                )
                 expected = torch.zeros_like(q)
                 for row in range(4):
                     seq = row // 2
@@ -41,7 +37,13 @@ class QuantizedKVTest(unittest.TestCase):
                         keys.transpose(0, 1)[None], values.transpose(0, 1)[None], enable_gqa=True,
                     )
                     expected[row] = out.view(queries, dim)
-                torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.012)
+                for splits in (4, 16, 32):
+                    with self.subTest(splits=splits):
+                        actual = paged_attention(
+                            q, key_cache, value_cache, key_scale, value_scale, block_table,
+                            cache_lengths, query_len=2, scale=dim ** -0.5, cache_format=cache_format, splits=splits,
+                        )
+                        torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.012)
 
 
 if __name__ == "__main__":

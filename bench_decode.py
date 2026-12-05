@@ -97,6 +97,7 @@ def main():
     parser.add_argument("--eager", action="store_true", help="关闭 CUDA Graph")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--kv-cache-dtype", choices=("auto", "int8", "fp8", "int4"), default="auto")
+    parser.add_argument("--kv-attention-splits", type=int, choices=(1, 2, 4, 8, 16, 32), default=4)
     parser.add_argument("--kv-sparse-mode", choices=("none", "window", "quest"), default="none")
     parser.add_argument("--kv-sparse-pages", type=int, default=16)
     parser.add_argument("--fuse-qk-rope", action="store_true")
@@ -139,6 +140,7 @@ def main():
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
         kv_cache_dtype=args.kv_cache_dtype,
+        kv_attention_splits=args.kv_attention_splits,
         kv_sparse_mode=args.kv_sparse_mode,
         kv_sparse_pages=args.kv_sparse_pages,
         fuse_qk_rope=args.fuse_qk_rope, fuse_kv_write=args.fuse_kv_write,
@@ -178,6 +180,7 @@ def main():
         "startup_peak_mib": startup_peak_mib,
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "kv_cache_dtype": config.kv_cache_dtype,
+        "kv_attention_splits": config.kv_attention_splits if config.kv_cache_dtype != "auto" else None,
         "kv_sparse_mode": config.kv_sparse_mode,
         "kv_sparse_pages": config.kv_sparse_pages if config.kv_sparse_mode != "none" else None,
         "fuse_qk_rope": config.fuse_qk_rope,

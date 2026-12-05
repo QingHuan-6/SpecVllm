@@ -19,6 +19,12 @@ class SLOPolicy:
             return seq.last_output_time + self.tpot
         return seq.arrival_time + self.ttft
 
+    def short_prefill_priority(self, seq: Sequence, now: float):
+        remaining = len(seq) - seq.num_cached_tokens
+        deadline = self.waiting_deadline(seq)
+        cost = remaining * (self.prefill_seconds_per_token or 0.0)
+        return now + cost > deadline, remaining, deadline
+
     def choose(
         self, waiting: deque[Sequence], running: deque[Sequence], token_budget: int, now: float,
     ) -> tuple[bool, int]:

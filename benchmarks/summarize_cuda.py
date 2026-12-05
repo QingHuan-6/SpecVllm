@@ -126,6 +126,7 @@ def main():
     quality = root / "2026-12-04-cuda-quality-online"
     followup = root / "2026-12-05-cuda-followup"
     ablation = root / "2026-12-05-cuda-ablation"
+    final_sweep = root / "2026-12-05-cuda-final-sweep"
     fusion = root / "2026-12-04-cuda-fusion-and-verifier"
     decode = sorted(path for folder, patterns in (
         ("2026-12-04-qwen3-1.7b-cuda-upstream-fa2", ("*.jsonl",)),
@@ -134,13 +135,14 @@ def main():
         ("2026-12-04-cuda-w8a8-and-sparse", ("sparse-*.jsonl", "w8a8.jsonl")),
         ("2026-12-04-cuda-fusion-and-verifier", ("fusion-*.jsonl",)),
         ("2026-12-05-cuda-ablation", ("decode-mixed-*.jsonl",)),
+        ("2026-12-05-cuda-final-sweep", ("decode-splits-*.jsonl", "decode-mixed-*.jsonl")),
     ) for pattern in patterns for path in (root / folder).glob(pattern))
     args.output.mkdir(parents=True, exist_ok=True)
     for name, table in (
         ("decode", decode_table(decode)),
         ("online", online_table(sorted(root.glob("2026-12-0[45]-cuda-*/online-*.jsonl")))),
         ("mmlu", mmlu_table(sorted([*quality.glob("mmlu-*.jsonl"), *followup.glob("mmlu-*.jsonl"),
-                                    *ablation.glob("mmlu-mixed-*.jsonl")]),
+                                    *ablation.glob("mmlu-mixed-*.jsonl"), *final_sweep.glob("mmlu-mixed-*.jsonl")]),
                             quality / "mmlu-dense.jsonl")),
         ("retrieval", retrieval_table(sorted([*quality.glob("retrieval-*.jsonl"), *followup.glob("retrieval-*.jsonl")]))),
         ("verification", verification_table(sorted(fusion.glob("verify-*.jsonl")))),

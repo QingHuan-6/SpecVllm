@@ -35,15 +35,16 @@ def load_model(model: nn.Module, path: str, include: Callable[[str], bool] | Non
                     weight_loader(param, f.get_tensor(weight_name))
 
 
-_LAYER_PROJECTION = re.compile(r"^model\.layers\.(\d+)\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)\.")
+_DECODER_LAYER = re.compile(r"^model\.layers\.(\d+)\.")
 
 
 def load_mixed_awq(model, quantized_checkpoint, dense_checkpoint, dense_layers):
     retained = set(dense_layers)
 
-    def retained_projection(name):
-        match = _LAYER_PROJECTION.match(name)
+    def retained_layer(name):
+        match = _DECODER_LAYER.match(name)
         return match is not None and int(match.group(1)) in retained
 
-    load_model(model, quantized_checkpoint, lambda name: not retained_projection(name))
-    load_model(model, dense_checkpoint, retained_projection)
+    # AWQ 会把激活缩放折进同一层的归一化和投影参数，恢复时应使用同一来源的整层张量。
+    load_model(model, quantized_checkpoint, lambda name: not retained_layer(name))
+    load_model(model, dense_checkpoint, retained_layer)

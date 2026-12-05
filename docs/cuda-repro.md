@@ -64,6 +64,11 @@ done
 
 python bench_profile.py --model "$target" --input-tokens 2048 --steps 16 --trace graph.trace.json
 
+ncu --profile-from-start off --launch-count 2 --clock-control none --cache-control none \
+  --kernel-name 'regex:.*(gemm|gemv|flash_fwd).*' \
+  --metrics dram__bytes_read.sum,dram__bytes_write.sum,gpu__time_duration.sum --csv \
+  python bench_profile.py --model "$target" --eager --input-tokens 2048 --hardware-range
+
 awq="$HOME/huggingface/Qwen3-4B-AWQ"
 python bench_decode.py --model "$awq" --yarn-factor 4 --batch-sizes 1 --context-lengths 40960 \
   --output-tokens 768 --repetitions 3 --max-num-batched-tokens 1024 --max-kv-cache-blocks 160 \
@@ -80,3 +85,8 @@ python bench_mmlu.py --model "$awq" --model-dtype float16 \
 ```
 
 实验报告中的数据按原始文件命名约定汇总。图表中容量测试、任务精度和吞吐使用不同轴或独立表格。`skipped` 行保留显存或模型容量原因。
+
+```bash
+pip install 'jsonschema==4.25.1'
+python benchmarks/check_json.py --output json-validity.csv /path/to/workloads-*.jsonl
+```

@@ -148,10 +148,10 @@ def _combine_partitions(PART, MAXIMA, NORMS, OUTPUT, D: tl.constexpr, SPLITS: tl
     tl.store(OUTPUT + row * D + dims, result)
 
 
-def paged_attention(query, keys, values, key_scale, value_scale, block_tables, cache_lengths, query_len, scale, cache_format):
+def paged_attention(query, keys, values, key_scale, value_scale, block_tables, cache_lengths, query_len, scale,
+                    cache_format, splits=4):
     rows, heads, head_dim = query.shape
     page_size, kv_heads = keys.shape[1:3]
-    splits = 4
     partial = torch.empty((rows, heads, splits, head_dim), dtype=torch.float32, device=query.device)
     maxima = torch.empty((rows, heads, splits), dtype=torch.float32, device=query.device)
     normalizers = torch.empty_like(maxima)

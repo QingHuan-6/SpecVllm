@@ -63,6 +63,7 @@ class Attention(nn.Module):
         self.k_cache = self.v_cache = torch.tensor([])
         self.k_scale = self.v_scale = None
         self.cache_format = "auto"
+        self.kv_attention_splits = 4
         self.quest_budget = None
         self.page_minima = self.page_maxima = None
 
@@ -121,7 +122,7 @@ class Attention(nn.Module):
         elif self.cache_format != "auto":
             o = paged_attention(q, k_cache, v_cache, self.k_scale, self.v_scale,
                                 context.block_tables, context.context_lens, context.decode_query_len,
-                                self.scale, self.cache_format)
+                                self.scale, self.cache_format, self.kv_attention_splits)
         else:    # decode
             query = q.reshape(-1, context.decode_query_len, q.size(-2), q.size(-1))
             tables, lengths = context.block_tables, context.context_lens
